@@ -55,6 +55,8 @@ cargo build --release
 
 To install the desktop entry and icon for the current user, see [docs/branding-install.md](docs/branding-install.md).
 
+To build a `.deb`, see [the packaging instructions](packaging/README.md).
+
 ## Profile format
 
 Profiles are JSON documents with a `format_version` header. The format is versioned old-to-new: newer releases open supported older profiles, and a file is only rewritten on an explicit Save. See [docs/profile-format.md](docs/profile-format.md) for the read pipeline, migration rules, and how to evolve the schema.
