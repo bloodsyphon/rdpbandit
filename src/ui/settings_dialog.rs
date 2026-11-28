@@ -20,6 +20,9 @@ pub struct SettingsSaveResult {
 /// Target metadata passed into `show_settings_dialog`.
 pub struct SettingsDialogInput {
     pub kind: NodeKind,
+    /// `true` when the dialog is creating a node that does not exist yet. A new Server starts
+    /// with empty fields instead of the "not applicable at group/profile level" placeholder.
+    pub creating: bool,
     pub display_name: String,
     pub server_identity: Option<ServerIdentity>,
     pub profile_path_label: Option<String>,
@@ -44,10 +47,15 @@ pub fn show_settings_dialog<F, P>(
         NodeKind::Group => "Group Settings",
         NodeKind::Server => "Server Settings",
     };
+    let title = if input.creating {
+        "New Server".to_owned()
+    } else {
+        format!("{title_prefix} — {}", input.display_name)
+    };
     let win = gtk4::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(&format!("{title_prefix} — {}", input.display_name))
+        .title(&title)
         .default_width(560)
         .default_height(520)
         .build();
@@ -683,10 +691,17 @@ pub fn show_settings_dialog<F, P>(
     let cek = input.cek;
     let orig_kind = input.kind;
     let orig_server = input.server_identity;
+    let creating = input.creating;
     let win_ok = win.clone();
 
     ok_btn.connect_clicked(move |_| {
-        let display_name = name_entry.text().trim().to_owned();
+        let mut display_name = name_entry.text().trim().to_owned();
+        if orig_kind == NodeKind::Server && creating {
+            // A new Server may be named after its host, like the old quick dialog did.
+            if display_name.is_empty() {
+                display_name = host_entry.text().trim().to_owned();
+            }
+        }
         if display_name.is_empty() {
             err_lbl.set_text("Display Name cannot be empty.");
             return;
@@ -808,4 +823,98 @@ fn make_inherit_check(is_root: bool, inherit: bool) -> gtk4::CheckButton {
     chk.set_active(!is_root && inherit);
     chk.set_visible(!is_root);
     chk
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn widgets_of<T: IsA<gtk4::Widget>>(root: &impl IsA<gtk4::Widget>) -> Vec<T> {
+        let mut out = Vec::new();
+        collect::<T>(root.as_ref(), &mut out);
+        out
+    }
+
+    fn collect<T: IsA<gtk4::Widget>>(widget: &gtk4::Widget, out: &mut Vec<T>) {
+        if let Some(found) = widget.downcast_ref::<T>() {
+            out.push(found.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            child = current.next_sibling();
+            collect(&current, out);
+        }
+    }
+
+    fn creating_input() -> SettingsDialogInput {
+        SettingsDialogInput {
+            kind: NodeKind::Server,
+            creating: true,
+            display_name: String::new(),
+            server_identity: Some(ServerIdentity {
+                host: String::new(),
+                port: 3389,
+                display_name: String::new(),
+                show_ip_in_tree: false,
+            }),
+            profile_path_label: None,
+            profile_protection: None,
+            node_settings: NodeSettings::default(),
+            parent_effective: EffectiveSettings::default(),
+            cek: Cek::generate(),
+        }
+    }
+
+    pub(crate) fn check_new_server_dialog_keeps_identity_fields_editable_and_accepts_the_dialog_as_is() {
+        let parent = gtk4::Window::new();
+        let result: Rc<RefCell<Option<SettingsSaveResult>>> = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&result);
+
+        show_settings_dialog(&parent, creating_input(), None::<fn()>, move |saved| {
+            *slot.borrow_mut() = Some(saved);
+        });
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let dialog = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.transient_for().as_ref() == Some(&parent))
+            .expect("settings dialog is shown");
+        assert_eq!(dialog.title().as_deref(), Some("New Server"));
+        assert!(
+            !widgets_of::<gtk4::SpinButton>(&dialog).is_empty(),
+            "the port spinner exists"
+        );
+        let port = widgets_of::<gtk4::SpinButton>(&dialog)[0].clone();
+        assert!(port.is_sensitive(), "a new server can set its own port");
+        assert_eq!(port.value(), 3389.0);
+
+        let entries = widgets_of::<gtk4::Entry>(&dialog);
+        assert!(entries.len() >= 2, "display name and host entries exist");
+        assert!(entries[1].is_sensitive(), "a new server can set its host");
+        entries[1].set_text("srv.example.local");
+
+        let save = widgets_of::<gtk4::Button>(&dialog)
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some("Save"))
+            .expect("Save button");
+        save.emit_clicked();
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let saved = result.borrow_mut().take().expect("Save returns a result");
+        let identity = saved.server_identity.expect("new servers carry an identity");
+        assert_eq!(identity.host, "srv.example.local");
+        assert_eq!(identity.port, 3389);
+        assert_eq!(
+            saved.display_name, "srv.example.local",
+            "an empty display name falls back to the host"
+        );
+        assert!(saved.settings.credentials.inherit);
+        assert!(saved.settings.resources.inherit);
+        assert!(saved.settings.display.inherit);
+        assert!(saved.settings.experience.inherit);
+        assert!(dialog.transient_for().is_some());
+        assert!(!dialog.is_visible(), "saving closes the dialog");
+        parent.close();
+    }
 }

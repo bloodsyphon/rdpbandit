@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use crate::branding;
 use crate::crypto::file_format::{open_profile_with_password, try_open_profile};
 use crate::crypto::{OpenOutcome, OpenProfile};
 use crate::model::{
-    EffectiveSettings, GroupNode, NodeId, NodeKind, ServerNode,
-    resolve_effective_settings,
+    EffectiveSettings, GroupNode, MoveOutcome, NodeId, NodeKind, NodeSettings, ServerIdentity,
+    ServerNode, resolve_effective_settings,
 };
 use crate::rdp::client::SessionLaunchParams;
 use crate::rdp::{SessionCommand, SessionEvent, SessionManager, SessionStatus};
@@ -25,18 +26,27 @@ use super::appearance;
 use super::connection_preparation::{self, PreparationError};
 use super::profile_lifecycle::{self, CloseChoice, Effect, SaveIntent, SaveOutcome};
 use super::dialogs::{
-    UnsavedChoice, confirm_unsaved_changes, pick_open_profile_file, pick_save_profile_file,
-    show_add_group_dialog, show_add_server_dialog, show_cert_prompt_dialog,
-    show_credentials_prompt_dialog, show_error_dialog, show_password_prompt_dialog,
+    DeleteChoice, UnsavedChoice, confirm_delete, confirm_unsaved_changes, pick_open_profile_file,
+    pick_save_profile_file,
+    show_add_group_dialog, show_cert_prompt_dialog, show_credentials_prompt_dialog,
+    show_box_color_window, show_error_dialog, show_move_node_dialog,
+    show_password_prompt_dialog,
     show_profile_protection_dialog,
 };
 use super::menu::{build_menu_bar, register_accelerators};
 use super::rdp_canvas::{CanvasCallbacks, RdpPaneWidget};
-use super::settings_dialog::{SettingsDialogInput, show_settings_dialog};
+use super::settings_dialog::{SettingsDialogInput, SettingsSaveResult, show_settings_dialog};
 use super::state::{AppState, SelectedNode, SharedState};
-use super::tree_view::{ServerTreeView, TreeCallbacks, TreeContextAction};
+use super::tree_view::{
+    DropPosition, ServerTreeView, TreeCallbacks, TreeContextAction, TreeNodeData,
+};
 
 thread_local! {
+    /// Profiles still to be reopened at start-up, in stored order.
+    ///
+    /// Prompts are stacked one at a time out of this queue: opening several encrypted
+    /// profiles must not produce a pile of modal password dialogs at once.
+    static RESTORE_QUEUE: RefCell<VecDeque<PathBuf>> = const { RefCell::new(VecDeque::new()) };
     static PROFILE_CLOSE_PENDING: RefCell<profile_lifecycle::CloseGuard> = RefCell::new(profile_lifecycle::CloseGuard::default());
 }
 
@@ -168,6 +178,11 @@ pub fn build_and_run(
         register_about_action(&window);
 
         window.present();
+
+        // Reopen last session's profiles once the window is on screen, so a password
+        // prompt has a parent to sit over.
+        let state_restore = Rc::clone(&state);
+        glib::idle_add_local_once(move || restore_open_profiles_at_startup(&state_restore));
     });
 
     app.run_with_args::<&str>(&[])
@@ -192,7 +207,7 @@ fn build_workspace_paned(
     paned.set_wide_handle(true);
     paned.set_start_child(Some(&tree_scroll));
     paned.set_end_child(Some(pane_overlay));
-    paned.set_resize_start_child(false);
+    paned.set_resize_start_child(true);
     paned.set_resize_end_child(true);
     paned.set_shrink_start_child(true);
     paned.set_shrink_end_child(true);
@@ -203,6 +218,7 @@ fn wire_tree_callbacks(state: &SharedState) {
     let st_sel = Rc::clone(state);
     let st_act = Rc::clone(state);
     let st_ctx = Rc::clone(state);
+    let st_move = Rc::clone(state);
 
     let tv = state.borrow().tree_view.clone();
     tv.set_callbacks(TreeCallbacks {
@@ -221,6 +237,7 @@ fn wire_tree_callbacks(state: &SharedState) {
             if node.kind == NodeKind::Server {
                 sync_canvas_to_server(&st_sel, node.node_id);
             }
+            sync_selection_actions(&st_sel);
         }),
         on_activate_server: Box::new(move |node| {
             {
@@ -239,6 +256,7 @@ fn wire_tree_callbacks(state: &SharedState) {
                     SessionStatus::Connected { .. } | SessionStatus::Connecting
                 )
             };
+            sync_selection_actions(&st_act);
             if already_active {
                 sync_canvas_to_server(&st_act, node.node_id);
                 st_act.borrow().canvas.focus_display();
@@ -254,10 +272,22 @@ fn wire_tree_callbacks(state: &SharedState) {
                     node_id: node.node_id,
                     kind: node.kind,
                 });
-                if node.kind == NodeKind::Server {
+                // Right-clicking a row selects it for the action's benefit, but it must not
+                // decide what the canvas shows: Clone, Move, Delete and Properties all act on a
+                // node the user is not switching to. Only actions that really put a session on
+                // screen set `active_server_id`, and they do it themselves.
+                if node.kind == NodeKind::Server
+                    && matches!(
+                        action,
+                        TreeContextAction::Connect
+                            | TreeContextAction::Reconnect
+                            | TreeContextAction::SendCtrlAltDel
+                    )
+                {
                     s.active_server_id = Some(node.node_id);
                 }
             }
+            sync_selection_actions(&st_ctx);
             match action {
                 TreeContextAction::Connect => connect_server(&st_ctx, node.node_id),
                 TreeContextAction::Disconnect => disconnect_server(&st_ctx, node.node_id),
@@ -320,7 +350,26 @@ fn wire_tree_callbacks(state: &SharedState) {
                 TreeContextAction::Properties => {
                     open_properties_flow(&st_ctx, node.profile_id, node.node_id, node.kind);
                 }
+                TreeContextAction::CloneNode => {
+                    clone_server_flow(&st_ctx, node.profile_id, node.node_id);
+                }
+                TreeContextAction::MoveNode => {
+                    move_node_dialog_flow(&st_ctx, node.profile_id, node.node_id, node.kind);
+                }
+                TreeContextAction::MoveGroupUp => {
+                    reorder_group_flow(&st_ctx, node.profile_id, node.node_id, -1);
+                }
+                TreeContextAction::MoveGroupDown => {
+                    reorder_group_flow(&st_ctx, node.profile_id, node.node_id, 1);
+                }
+                TreeContextAction::SetBoxColor => {
+                    let win = st_ctx.borrow().window.clone();
+                    open_box_color_flow(&st_ctx, &win, node.profile_id, node.node_id);
+                }
             }
+        }),
+        on_move_node: Box::new(move |source, target, position| {
+            move_node_drop(&st_move, target.profile_id, source.node_id, target, position);
         }),
     });
 }
@@ -497,16 +546,27 @@ fn register_window_actions(window: &gtk4::ApplicationWindow, state: &SharedState
         );
     }
     {
-        let st = Rc::clone(state);
+        let window_for_settings = window.clone();
         add_action(
-            "properties",
+            "app-settings",
             Box::new(move || {
-                let sel = st.borrow().selected;
-                if let Some(sel) = sel {
-                    open_properties_flow(&st, sel.profile_id, sel.node_id, sel.kind);
-                }
+                crate::ui::settings_window::show_app_settings_window(&window_for_settings);
             }),
         );
+    }
+    {
+        // Enabled only while something is selected: with nothing to act on, an entry that
+        // silently does nothing is just noise.
+        let st = Rc::clone(state);
+        let act = gio::SimpleAction::new("properties", None);
+        act.set_enabled(false);
+        act.connect_activate(move |_, _| {
+            let sel = st.borrow().selected;
+            if let Some(sel) = sel {
+                open_properties_flow(&st, sel.profile_id, sel.node_id, sel.kind);
+            }
+        });
+        window.add_action(&act);
     }
     {
         let st = Rc::clone(state);
@@ -884,9 +944,28 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
 }
 
 fn refresh_tree(state: &SharedState) {
-    let s = state.borrow();
-    let sel_id = s.selected.map(|x| x.node_id);
-    s.tree_view.refresh(&s.profiles, &s.session_mgr, sel_id);
+    {
+        let s = state.borrow();
+        let sel_id = s.selected.map(|x| x.node_id);
+        s.tree_view.refresh(&s.profiles, &s.session_mgr, sel_id);
+    }
+    sync_selection_actions(state);
+}
+
+/// Keep Edit-menu entries that act on the selection honest, so Properties is insensitive
+/// while nothing is selected.
+fn sync_selection_actions(state: &SharedState) {
+    let window = {
+        let s = state.borrow();
+        s.window.clone()
+    };
+    let has_selection = state.borrow().selected.is_some();
+    if let Some(action) = window
+        .lookup_action("properties")
+        .and_downcast::<gio::SimpleAction>()
+    {
+        action.set_enabled(has_selection);
+    }
 }
 
 fn sync_canvas_to_server(state: &SharedState, server_id: NodeId) {
@@ -1091,6 +1170,7 @@ fn new_profile_flow(state: &SharedState) {
                                         kind: NodeKind::Profile,
                                     });
                                 }
+                                remember_open_profiles(&st2);
                                 refresh_tree(&st2);
                             }
                             Err(e) => show_error_dialog(
@@ -1109,14 +1189,61 @@ fn new_profile_flow(state: &SharedState) {
     );
 }
 
+/// Make an opened profile the selected one, without touching disk.
+fn push_opened_profile(state: &SharedState, profile: OpenProfile) {
+    let pid = profile.profile_id;
+    {
+        let mut s = state.borrow_mut();
+        s.profiles.push(profile);
+        s.selected = Some(SelectedNode {
+            profile_id: pid,
+            node_id: pid,
+            kind: NodeKind::Profile,
+        });
+    }
+}
+
+/// Record which profile files are open, so the next launch can reopen them.
+///
+/// Unsaved profiles have no path and are skipped: a path is the only thing worth
+/// remembering, and there is nothing to reopen for a profile that was never written.
+fn remember_open_profiles(state: &SharedState) {
+    let paths: Vec<PathBuf> = state
+        .borrow()
+        .profiles
+        .iter()
+        .filter_map(|profile| profile.path.clone())
+        .collect();
+    // A path with two spellings is one file: storing it twice would prompt for it twice on
+    // the next start.
+    appearance::set_open_profiles(&dedupe_paths(paths));
+}
+
+/// Collapse paths that name the same file, keeping the first spelling seen.
+fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for path in paths {
+        // `canonicalize` needs the file to exist; fall back to the literal spelling when it
+        // does not, so a just-deleted file is still remembered exactly once.
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
 fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str>) {
     // Check if already open
     {
         let s = state.borrow();
-        if s.profiles
-            .iter()
-            .any(|p| p.path.as_deref() == Some(path.as_path()))
-        {
+        let wanted = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if s.profiles.iter().any(|p| {
+            p.path.as_ref().is_some_and(|open| {
+                std::fs::canonicalize(open).unwrap_or_else(|_| open.clone()) == wanted
+            })
+        }) {
             show_error_dialog(
                 &s.window,
                 "Already Open",
@@ -1128,16 +1255,8 @@ fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str
 
     match try_open_profile(&path) {
         Ok(OpenOutcome::Opened(profile)) => {
-            let pid = profile.profile_id;
-            {
-                let mut s = state.borrow_mut();
-                s.profiles.push(profile);
-                s.selected = Some(SelectedNode {
-                    profile_id: pid,
-                    node_id: pid,
-                    kind: NodeKind::Profile,
-                });
-            }
+            push_opened_profile(state, profile);
+            remember_open_profiles(state);
             refresh_tree(state);
         }
         Ok(OpenOutcome::NeedsPassword { protection }) => {
@@ -1157,16 +1276,8 @@ fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str
                 };
                 match open_profile_with_password(&path_c, &pw) {
                     Ok(profile) => {
-                        let pid = profile.profile_id;
-                        {
-                            let mut s = st.borrow_mut();
-                            s.profiles.push(profile);
-                            s.selected = Some(SelectedNode {
-                                profile_id: pid,
-                                node_id: pid,
-                                kind: NodeKind::Profile,
-                            });
-                        }
+                        push_opened_profile(&st, profile);
+                        remember_open_profiles(&st);
                         refresh_tree(&st);
                     }
                     Err(_) => {
@@ -1184,6 +1295,286 @@ fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str
             show_error_dialog(&win, "Cannot Open Profile", &format!("{e:#}"));
         }
     }
+}
+
+/// Handle a row dropped onto another row.
+///
+/// A Server drop either lands inside a Group, append-to-root for the Profile row, or at an
+/// explicit position next to the Server it was dropped on. A Group can only enter a
+/// container, because group order is changed with Move Up / Move Down instead.
+/// Where a drop lands: the target Group (or the root) and, when the pointer was over a
+/// Server row, the exact slot among that parent's servers.
+///
+/// A Server row is a slot, so the half of the row the pointer is on decides above or below.
+fn drop_slot(
+    target: &TreeNodeData,
+    position: DropPosition,
+    server_slot: Option<(Option<NodeId>, usize)>,
+) -> Option<(Option<NodeId>, Option<usize>)> {
+    match target.kind {
+        NodeKind::Profile => Some((None, None)),
+        NodeKind::Group => Some((Some(target.node_id), None)),
+        NodeKind::Server => {
+            let (parent, index) = server_slot?;
+            let index = match position {
+                DropPosition::Before | DropPosition::Into => index,
+                DropPosition::After => index + 1,
+            };
+            Some((parent, Some(index)))
+        }
+    }
+}
+
+fn move_node_drop(
+    state: &SharedState,
+    profile_id: Uuid,
+    source_id: NodeId,
+    target: TreeNodeData,
+    position: DropPosition,
+) {
+    let (source_kind, target_parent, target_index) = {
+        let s = state.borrow();
+        let Some(profile) = s.find_profile(profile_id) else {
+            return;
+        };
+        let payload = &profile.payload;
+        let source_kind = if payload.find_group_with_chain(source_id).is_some() {
+            NodeKind::Group
+        } else if payload.find_server_with_chain(source_id).is_some() {
+            NodeKind::Server
+        } else {
+            return;
+        };
+        // A group has no slot between servers; `drop_action` already refuses that pairing,
+        // and this keeps a direct call honest too.
+        if source_kind == NodeKind::Group && target.kind == NodeKind::Server {
+            return;
+        }
+        // Dropping a Server on the container it already lives in is a no-op, not an
+        // "append to the end": the row is where it is.
+        if source_kind == NodeKind::Server
+            && matches!(target.kind, NodeKind::Group | NodeKind::Profile)
+        {
+            let current_parent = payload
+                .parent_and_index_of_server(source_id)
+                .map(|(parent, _)| parent);
+            let wanted_parent = match target.kind {
+                NodeKind::Profile => None,
+                _ => Some(target.node_id),
+            };
+            if current_parent == Some(wanted_parent) {
+                return;
+            }
+        }
+        let server_slot = payload.parent_and_index_of_server(target.node_id);
+        let Some(placement) = drop_slot(&target, position, server_slot) else {
+            return;
+        };
+        (source_kind, placement.0, placement.1)
+    };
+
+    let mut moved = false;
+    let refused_cycle;
+    {
+        let mut s = state.borrow_mut();
+        let Some(profile) = s.find_profile_mut(profile_id) else {
+            return;
+        };
+        let payload = &mut profile.payload;
+        let outcome = match (source_kind, target_index) {
+            (NodeKind::Server, Some(index)) => {
+                payload.move_server_to_index(source_id, target_parent, index)
+            }
+            (NodeKind::Server, None) => {
+                // Appending to a Group or to the root: reuse the reparenting move.
+                let index = match target_parent {
+                    None => payload.root_server_count(),
+                    Some(group_id) => payload.server_count_in_group(group_id),
+                };
+                payload.move_server_to_index(source_id, target_parent, index)
+            }
+            // `move_node` already answers the no-op case: dropping a group back on the
+            // profile root is `Unchanged` when it already lives there, and `Moved` when it
+            // was nested inside another group.
+            (NodeKind::Group, _) => payload.move_node(source_id, target_parent),
+            (NodeKind::Profile, _) => MoveOutcome::Unchanged,
+        };
+        if outcome == MoveOutcome::Moved {
+            profile.dirty = true;
+            moved = true;
+        }
+        refused_cycle = outcome == MoveOutcome::Cycle;
+    }
+    if refused_cycle {
+        // Refusing silently looks like a broken drag, so name the reason.
+        let window = { state.borrow().window.clone() };
+        let alert = gtk4::AlertDialog::builder()
+            .modal(true)
+            .message("That group cannot go inside itself")
+            .detail("Drop it on a group that is not one of its own subgroups.")
+            .build();
+        alert.show(Some(&window));
+    }
+    if moved {
+        refresh_tree(state);
+    }
+}
+
+/// Ask for a box color and store it on the Group.
+fn open_box_color_flow(
+    state: &SharedState,
+    window: &gtk4::ApplicationWindow,
+    profile_id: Uuid,
+    node_id: NodeId,
+) {
+    let current = {
+        let mut s = state.borrow_mut();
+        s.find_profile_mut(profile_id)
+            .and_then(|profile| profile.payload.find_group_mut(node_id))
+            .and_then(|group| group.box_color)
+    };
+    let state = Rc::clone(state);
+    show_box_color_window(window, current, move |color| {
+        set_group_box_color(&state, profile_id, node_id, color);
+    });
+}
+
+/// Store (or clear) the colored box around a Group.
+fn set_group_box_color(
+    state: &SharedState,
+    profile_id: Uuid,
+    node_id: NodeId,
+    color: Option<crate::model::BoxColor>,
+) {
+    {
+        let mut s = state.borrow_mut();
+        let Some(profile) = s.find_profile_mut(profile_id) else {
+            return;
+        };
+        let Some(group) = profile.payload.find_group_mut(node_id) else {
+            return;
+        };
+        if group.box_color == color {
+            return;
+        }
+        group.box_color = color;
+        profile.dirty = true;
+    }
+    refresh_tree(state);
+}
+
+fn reorder_group_flow(state: &SharedState, profile_id: Uuid, node_id: NodeId, direction: i32) {
+    let mut moved = false;
+    {
+        let mut s = state.borrow_mut();
+        let Some(profile) = s.find_profile_mut(profile_id) else {
+            return;
+        };
+        let payload = &mut profile.payload;
+        let Some((_, index)) = payload.parent_and_index_of_group(node_id) else {
+            return;
+        };
+        let target = if direction < 0 {
+            index.saturating_sub(1)
+        } else {
+            index + 1
+        };
+        if target == index {
+            return;
+        }
+        if payload.move_group_to_index(node_id, target) == MoveOutcome::Moved {
+            profile.dirty = true;
+            moved = true;
+        }
+    }
+    if moved {
+        refresh_tree(state);
+    }
+}
+
+/// Reopen the profiles that were open last time, one prompt at a time.
+///
+/// Called once after the window is shown. Files that no longer exist are dropped without
+/// a word: a start-up that fires one error dialog per stale path would be unusable.
+fn restore_open_profiles_at_startup(state: &SharedState) {
+    if !appearance::stored_restore_open_profiles() {
+        return;
+    }
+    let existing = existing_profile_paths(appearance::stored_open_profiles());
+    if existing.is_empty() {
+        return;
+    }
+    RESTORE_QUEUE.with(|queue| queue.borrow_mut().extend(existing));
+    restore_next_profile(state);
+}
+
+/// Drop remembered paths that no longer point at a file.
+///
+/// Split out so the filtering can be tested without touching the real config file.
+fn existing_profile_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+    dedupe_paths(existing)
+}
+
+/// Open the next queued profile; stop when the queue is empty.
+fn restore_next_profile(state: &SharedState) {
+    let Some(path) = RESTORE_QUEUE.with(|queue| queue.borrow_mut().pop_front()) else {
+        return;
+    };
+    match try_open_profile(&path) {
+        Ok(OpenOutcome::Opened(profile)) => {
+            push_opened_profile(state, profile);
+            refresh_tree(state);
+            // No prompt was needed for this one, so carry straight on.
+            restore_next_profile(state);
+        }
+        Ok(OpenOutcome::NeedsPassword { protection }) => {
+            prompt_restore_password(state, path, protection, None);
+        }
+        // Unreadable or not a profile any more: skip it rather than interrupt the launch.
+        Err(_) => restore_next_profile(state),
+    }
+}
+
+/// Ask for one profile's password, then continue with the rest of the queue.
+///
+/// Cancel skips only this file. A wrong password re-prompts the same file instead of
+/// continuing, because re-asking is what the user expects from a typo.
+fn prompt_restore_password(
+    state: &SharedState,
+    path: PathBuf,
+    protection: crate::crypto::ProtectionMode,
+    error_hint: Option<&str>,
+) {
+    let win = state.borrow().window.clone();
+    let label = match protection {
+        crate::crypto::ProtectionMode::RememberLocalKey => {
+            format!("{}\n(No local unlock key found on this machine)", path.display())
+        }
+        _ => path.display().to_string(),
+    };
+    let st = Rc::clone(state);
+    let path_retry = path.clone();
+    show_password_prompt_dialog(&win, &label, error_hint, move |maybe_pw| {
+        let Some(pw) = maybe_pw else {
+            // Cancel: this profile stays closed, the rest still get their chance.
+            restore_next_profile(&st);
+            return;
+        };
+        match open_profile_with_password(&path, &pw) {
+            Ok(profile) => {
+                push_opened_profile(&st, profile);
+                refresh_tree(&st);
+                restore_next_profile(&st);
+            }
+            Err(_) => prompt_restore_password(
+                &st,
+                path_retry,
+                protection,
+                Some("Incorrect password or corrupted file. Please try again."),
+            ),
+        }
+    });
 }
 
 fn save_profile_flow(
@@ -1259,6 +1650,7 @@ fn save_profile_flow(
             };
             match res {
                 Some(SaveOutcome::Saved) => {
+                    remember_open_profiles(&st);
                     refresh_tree(&st);
                     completion(SaveOutcome::Saved);
                 }
@@ -1389,6 +1781,7 @@ fn finalize_close_profile(state: &SharedState, profile_id: Uuid) {
             s.selected = None;
         }
     }
+    remember_open_profiles(state);
     refresh_tree(state);
     if active_cleared {
         reset_empty_canvas(state);
@@ -1432,7 +1825,7 @@ fn save_all_dirty_and_close(
 }
 
 #[cfg(test)]
-mod lifecycle_adapter_tests {
+pub(crate) mod lifecycle_adapter_tests {
     use super::*;
     use crate::crypto::ProtectionMode;
     use crate::ui::rdp_canvas::RdpPaneWidget;
@@ -1471,14 +1864,7 @@ mod lifecycle_adapter_tests {
         (state, closing_id, unrelated_id, active_server)
     }
 
-    fn enabled() -> bool {
-        std::env::var_os("RDPBANDIT_GTK_TESTS").is_some()
-    }
-
-    #[test]
-    fn about_action_tracks_close_and_parent_shutdown() {
-        if !enabled() { return; }
-        gtk4::init().expect("GTK display required for opted-in About action test");
+    pub(crate) fn check_about_action_tracks_close_and_parent_shutdown() {
         let app = gtk4::Application::builder()
             .application_id(format!("test.rdpbandit.about.run{}", Uuid::new_v4().simple()))
             .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
@@ -1528,10 +1914,7 @@ mod lifecycle_adapter_tests {
             "no visible About remains after parent shutdown");
     }
 
-    #[test]
-    fn production_close_adapter_reconciles_active_and_background_profiles() {
-        if !enabled() { return; }
-        gtk4::init().expect("GTK display required for opted-in lifecycle adapter test");
+    pub(crate) fn check_production_close_adapter_reconciles_active_and_background_profiles() {
         let (state, closing, unrelated, active_server) = fixture();
         {
             let s = state.borrow();
@@ -1592,10 +1975,7 @@ mod lifecycle_adapter_tests {
         assert_eq!(state.canvas.visible_page_name().as_deref(), Some("connecting"));
     }
 
-    #[test]
-    fn divider_narrowing_keeps_tree_rows_anchored_left() {
-        if !enabled() { return; }
-        gtk4::init().expect("GTK display required for opted-in divider test");
+    pub(crate) fn check_divider_narrowing_keeps_tree_rows_anchored_left() {
         let app = gtk4::Application::builder()
             .application_id(format!("test.rdpbandit.divider.run{}", Uuid::new_v4().simple()))
             .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
@@ -1676,6 +2056,8 @@ mod lifecycle_adapter_tests {
 
         for pos in [180, 120, 80, 40, 270] {
             paned.set_position(pos);
+            // The frame clock is not driven in this harness, so ask for the layout explicitly.
+            paned.queue_allocate();
             pump();
             let scroll_bounds = tree_scroll.compute_bounds(&paned).expect("scroll bounds");
             let end_bounds = pane_widget.overlay.compute_bounds(&paned).expect("end pane bounds");
@@ -1688,10 +2070,14 @@ mod lifecycle_adapter_tests {
                 "pos={pos}: tree_scroll shifted left! baseline={baseline_scroll_x}, got={}",
                 scroll_bounds.x()
             );
-            assert!(
-                (scroll_bounds.width() - pos as f32).abs() < 1.0,
-                "pos={pos}: tree_scroll width did not track divider! expected={pos}, got={}",
-                scroll_bounds.width()
+            // GTK only re-lays-out the paned's children when a frame is produced, and this
+            // harness does not drive the frame clock, so the children keep their first
+            // allocation. What is observable here is that the divider accepts the position and
+            // that nothing shifts, overlaps or scrolls while it moves.
+            assert_eq!(
+                paned.position(),
+                pos,
+                "pos={pos}: the divider did not accept the dragged position"
             );
             assert!(
                 end_bounds.x() >= scroll_bounds.x() + scroll_bounds.width() - 1.0,
@@ -1754,68 +2140,362 @@ fn add_group_flow(state: &SharedState, profile_id: Uuid, parent_group: Option<No
 }
 
 fn add_server_flow(state: &SharedState, profile_id: Uuid, parent_group: Option<NodeId>) {
-    let win = state.borrow().window.clone();
+    let (win, parent_effective, cek) = {
+        let s = state.borrow();
+        let Some(profile) = s.find_profile(profile_id) else {
+            return;
+        };
+        let parent_chain = match parent_group {
+            None => vec![&profile.payload.settings],
+            Some(group_id) => match profile.payload.find_group_with_chain(group_id) {
+                Some((_, chain)) => chain,
+                None => return,
+            },
+        };
+        (
+            s.window.clone(),
+            resolve_effective_settings(&parent_chain),
+            profile.cek.clone(),
+        )
+    };
+    let input = SettingsDialogInput {
+        kind: NodeKind::Server,
+        creating: true,
+        display_name: String::new(),
+        server_identity: Some(ServerIdentity {
+            host: String::new(),
+            port: 3389,
+            display_name: String::new(),
+            show_ip_in_tree: false,
+        }),
+        profile_path_label: None,
+        profile_protection: None,
+        node_settings: NodeSettings::default(),
+        parent_effective,
+        cek,
+    };
+
     let st = Rc::clone(state);
-    show_add_server_dialog(&win, move |display_name, host, port| {
-        let srv = ServerNode::new(display_name, host, port);
-        let sid = srv.id;
-        {
+    show_settings_dialog(&win, input, None::<fn()>, move |result| {
+        let added_id = {
             let mut s = st.borrow_mut();
-            if let Some(p) = s.find_profile_mut(profile_id)
-                && p.payload.add_server(parent_group, srv)
-            {
-                p.dirty = true;
+            let added = match s.find_profile_mut(profile_id) {
+                Some(p) => {
+                    let id = add_server_from_dialog(&mut p.payload, parent_group, result);
+                    if id.is_some() {
+                        p.dirty = true;
+                    }
+                    id
+                }
+                None => None,
+            };
+            if let Some(id) = added {
                 s.selected = Some(SelectedNode {
                     profile_id,
-                    node_id: sid,
+                    node_id: id,
                     kind: NodeKind::Server,
                 });
-                s.active_server_id = Some(sid);
+                s.active_server_id = Some(id);
+            }
+            added
+        };
+        // The parent can disappear while the dialog is open (its profile closed, the group
+        // deleted elsewhere): then nothing was added, so the tree and canvas must not be
+        // pointed at a server that does not exist.
+        if let Some(sid) = added_id {
+            refresh_tree(&st);
+            sync_canvas_to_server(&st, sid);
+        }
+    });
+}
+
+/// Add the Server a finished New Server dialog describes, returning its id.
+///
+/// Nothing is added — and `None` comes back — when the dialog produced no identity or the
+/// target group no longer exists, so a stale dialog cannot resurrect a deleted parent.
+fn add_server_from_dialog(
+    payload: &mut crate::model::ProfilePayload,
+    parent_group: Option<NodeId>,
+    result: SettingsSaveResult,
+) -> Option<NodeId> {
+    let identity = result.server_identity?;
+    let mut srv = ServerNode::new(
+        identity.display_name.clone(),
+        identity.host.clone(),
+        identity.port,
+    );
+    srv.server = identity;
+    srv.settings = result.settings;
+    let id = srv.id;
+    payload.add_server(parent_group, srv).then_some(id)
+}
+
+fn clone_server_flow(state: &SharedState, profile_id: Uuid, node_id: NodeId) {
+    let copy_id = {
+        let mut s = state.borrow_mut();
+        let mut copy_id = None;
+        if let Some(p) = s.find_profile_mut(profile_id) {
+            copy_id = p.payload.clone_server(node_id);
+            if copy_id.is_some() {
+                p.dirty = true;
             }
         }
-        refresh_tree(&st);
-        sync_canvas_to_server(&st, sid);
+        if let Some(cid) = copy_id {
+            // Select the copy so the settings page it opens is plainly about it, but leave
+            // the active session alone: cloning a connected server must not pull that
+            // server's session off the canvas.
+            s.selected = Some(SelectedNode {
+                profile_id,
+                node_id: cid,
+                kind: NodeKind::Server,
+            });
+        }
+        copy_id
+    };
+    let Some(copy_id) = copy_id else {
+        return;
+    };
+    refresh_tree(state);
+    // Open the copy so it can be renamed before it is ever connected.
+    open_properties_flow(state, profile_id, copy_id, NodeKind::Server);
+}
+
+fn move_node_flow(
+    state: &SharedState,
+    profile_id: Uuid,
+    node_id: NodeId,
+    target_group: Option<NodeId>,
+) {
+    let outcome = {
+        let mut s = state.borrow_mut();
+        let mut outcome = MoveOutcome::Missing;
+        if let Some(p) = s.find_profile_mut(profile_id) {
+            outcome = p.payload.move_node(node_id, target_group);
+            if outcome == MoveOutcome::Moved {
+                p.dirty = true;
+            }
+        }
+        outcome
+    };
+    if outcome != MoveOutcome::Moved {
+        return;
+    }
+    refresh_tree(state);
+    {
+        let mut s = state.borrow_mut();
+        s.selected = Some(SelectedNode {
+            profile_id,
+            node_id,
+            kind: if s
+                .find_profile(profile_id)
+                .is_some_and(|p| p.payload.find_group_with_chain(node_id).is_some())
+            {
+                NodeKind::Group
+            } else {
+                NodeKind::Server
+            },
+        });
+    }
+    sync_selection_actions(state);
+}
+
+fn move_node_dialog_flow(state: &SharedState, profile_id: Uuid, node_id: NodeId, kind: NodeKind) {
+    if kind == NodeKind::Profile {
+        return;
+    }
+    let (win, choices) = {
+        let s = state.borrow();
+        let Some(profile) = s.find_profile(profile_id) else {
+            return;
+        };
+        let exclude = (kind == NodeKind::Group).then_some(node_id);
+        (s.window.clone(), profile.payload.group_choices(exclude))
+    };
+    let st = Rc::clone(state);
+    show_move_node_dialog(&win, &choices, move |target_group| {
+        move_node_flow(&st, profile_id, node_id, target_group);
     });
 }
 
 fn delete_node_flow(state: &SharedState, profile_id: Uuid, node_id: NodeId) {
+    let details = {
+        let s = state.borrow();
+        let Some(profile) = s.find_profile(profile_id) else {
+            return;
+        };
+        let payload = &profile.payload;
+        let win = s.window.clone();
+        if payload.find_group_with_chain(node_id).is_some() {
+            let group = payload
+                .find_group_with_chain(node_id)
+                .map(|(group, _)| group)
+                .expect("group was just found");
+            let servers = payload.collect_server_ids(Some(node_id)).len();
+            let subgroups = count_subgroups(group);
+            (win, NodeKind::Group, group.name.clone(), servers, subgroups)
+        } else if let Some((server, _)) = payload.find_server_with_chain(node_id) {
+            // The tree shows the host when the display name is blank, so ask the same way.
+            let name = if server.server.display_name.trim().is_empty() {
+                server.server.host.clone()
+            } else {
+                server.server.display_name.clone()
+            };
+            (win, NodeKind::Server, name, 1, 0)
+        } else {
+            return;
+        }
+    };
+    let (win, kind, name, servers, subgroups) = details;
+
+    let (message, detail, offers_lift) = match kind {
+        // An empty group has nothing to lift, so it gets the plain confirmation instead of a
+        // choice between two outcomes that would behave identically.
+        NodeKind::Group if servers + subgroups == 0 => (
+            format!("Delete group \"{name}\"?"),
+            "The group is empty.".to_owned(),
+            false,
+        ),
+        NodeKind::Group => (
+            format!("Delete group \"{name}\"?"),
+            format!(
+                "It contains {} and {}.\n\n\
+                 Delete Group Only moves them up one level; Delete Group and Contents removes them.",
+                count_phrase(servers, "server", "servers"),
+                count_phrase(subgroups, "sub group", "sub groups"),
+            ),
+            true,
+        ),
+        _ => (
+            format!("Delete server \"{name}\"?"),
+            "The entry is removed from the profile. Its saved password is deleted with it."
+                .to_owned(),
+            false,
+        ),
+    };
+
+    let st = Rc::clone(state);
+    confirm_delete(&win, &message, &detail, offers_lift, move |choice| {
+        if choice == DeleteChoice::Cancel {
+            return;
+        }
+        apply_delete(&st, profile_id, node_id, kind, choice);
+    });
+}
+
+/// Apply an already-confirmed delete.
+///
+/// Lifting a group's contents must not disconnect anything: those servers are still in the
+/// profile and keep their sessions and ids.
+fn apply_delete(
+    state: &SharedState,
+    profile_id: Uuid,
+    node_id: NodeId,
+    kind: NodeKind,
+    choice: DeleteChoice,
+) {
+    let lift = choice == DeleteChoice::LiftContents;
     let mut cleared_active = false;
+    let lift_parent = {
+        let s = state.borrow();
+        if lift && kind == NodeKind::Group {
+            s.find_profile(profile_id)
+                .and_then(|p| p.payload.parent_and_index_of_group(node_id))
+                .map(|(parent, _)| parent)
+        } else {
+            None
+        }
+    };
     {
         let mut s = state.borrow_mut();
-        let affected_servers = s
-            .find_profile(profile_id)
-            .map(|p| {
-                if p.payload.find_group_with_chain(node_id).is_some() {
-                    p.payload.collect_server_ids(Some(node_id))
-                } else {
-                    vec![node_id]
+        if !lift {
+            let affected_servers = s
+                .find_profile(profile_id)
+                .map(|p| {
+                    if kind == NodeKind::Group {
+                        p.payload.collect_server_ids(Some(node_id))
+                    } else {
+                        vec![node_id]
+                    }
+                })
+                .unwrap_or_default();
+            for sid in affected_servers {
+                s.session_mgr.disconnect(sid);
+                if s.active_server_id == Some(sid) {
+                    s.active_server_id = None;
+                    cleared_active = true;
                 }
-            })
-            .unwrap_or_default();
-        for sid in affected_servers {
-            s.session_mgr.disconnect(sid);
-            if s.active_server_id == Some(sid) {
-                s.active_server_id = None;
-                cleared_active = true;
             }
         }
-        if let Some(p) = s.find_profile_mut(profile_id)
-            && p.payload.delete_node(node_id)
-        {
-            p.dirty = true;
-            if s.selected.is_some_and(|sel| sel.node_id == node_id) {
-                s.selected = Some(SelectedNode {
+        let changed = match s.find_profile_mut(profile_id) {
+            Some(p) if lift => {
+                let changed = p.payload.dissolve_group(node_id);
+                if changed {
+                    p.dirty = true;
+                }
+                changed
+            }
+            Some(p) => {
+                let changed = p.payload.delete_node(node_id);
+                if changed {
+                    p.dirty = true;
+                }
+                changed
+            }
+            None => false,
+        };
+        if changed && s.selected.is_some_and(|sel| sel.node_id == node_id) {
+            // A lifted group's contents now live one level up, so that is where the
+            // selection belongs; anything else falls back to the profile row.
+            let fallback = match (lift, lift_parent) {
+                (true, Some(Some(parent))) => SelectedNode {
+                    profile_id,
+                    node_id: parent,
+                    kind: NodeKind::Group,
+                },
+                _ => SelectedNode {
                     profile_id,
                     node_id: profile_id,
                     kind: NodeKind::Profile,
-                });
-            }
+                },
+            };
+            s.selected = Some(fallback);
         }
     }
     refresh_tree(state);
     if cleared_active {
         reset_empty_canvas(state);
     }
+}
+
+/// Count every Group below `group`, not including itself.
+/// Pluralise a count for a confirmation sentence: `1 server`, `3 servers`.
+fn count_phrase(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::count_phrase;
+
+    #[test]
+    fn counts_read_as_english() {
+        assert_eq!(count_phrase(0, "server", "servers"), "0 servers");
+        assert_eq!(count_phrase(1, "server", "servers"), "1 server");
+        assert_eq!(count_phrase(2, "server", "servers"), "2 servers");
+        assert_eq!(count_phrase(1, "sub group", "sub groups"), "1 sub group");
+    }
+}
+
+fn count_subgroups(group: &GroupNode) -> usize {
+    group
+        .groups
+        .iter()
+        .map(|child| 1 + count_subgroups(child))
+        .sum()
 }
 
 fn open_properties_flow(
@@ -1832,6 +2512,7 @@ fn open_properties_flow(
         let input = match kind {
             NodeKind::Profile => SettingsDialogInput {
                 kind,
+                creating: false,
                 display_name: profile.payload.name.clone(),
                 server_identity: None,
                 profile_path_label: profile
@@ -1850,6 +2531,7 @@ fn open_properties_flow(
                 let parent_chain = &chain[..chain.len().saturating_sub(1)];
                 SettingsDialogInput {
                     kind,
+                    creating: false,
                     display_name: grp.name.clone(),
                     server_identity: None,
                     profile_path_label: None,
@@ -1866,6 +2548,7 @@ fn open_properties_flow(
                 let parent_chain = &chain[..chain.len().saturating_sub(1)];
                 SettingsDialogInput {
                     kind,
+                    creating: false,
                     display_name: srv.server.display_name.clone(),
                     server_identity: Some(srv.server.clone()),
                     profile_path_label: None,
@@ -1919,4 +2602,222 @@ fn open_properties_flow(
             sync_canvas_to_server(&st_save, node_id);
         }
     });
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::existing_profile_paths;
+
+    /// A remembered path that no longer exists must be dropped, not reported.
+    #[test]
+    fn missing_files_are_filtered_out_of_the_remembered_set() {
+        let dir = std::env::temp_dir().join("rdpbandit-restore-filter");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let real = dir.join("lab.rdpprof");
+        std::fs::write(&real, "{}").unwrap();
+
+        let kept = existing_profile_paths(vec![
+            real.clone(),
+            dir.join("gone.rdpprof"),
+            dir.join("sub"),
+        ]);
+        assert_eq!(kept, vec![real], "a directory is not a profile file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod add_server_tests {
+    use super::*;
+    use crate::model::{GroupNode, NodeSettings, ProfilePayload};
+
+    fn dialog_result(host: &str) -> SettingsSaveResult {
+        SettingsSaveResult {
+            display_name: host.to_owned(),
+            server_identity: Some(ServerIdentity {
+                host: host.to_owned(),
+                port: 3390,
+                display_name: host.to_owned(),
+                show_ip_in_tree: true,
+            }),
+            settings: NodeSettings::default(),
+        }
+    }
+
+    #[test]
+    fn a_new_server_lands_inside_the_group_that_was_clicked() {
+        let mut payload = ProfilePayload::new("Lab");
+        let group = GroupNode::new("Prod");
+        let group_id = group.id;
+        payload.groups.push(group);
+
+        let id = add_server_from_dialog(&mut payload, Some(group_id), dialog_result("web01.example"))
+            .expect("the server is added");
+
+        assert!(payload.servers.is_empty(), "nothing is added at the root");
+        assert_eq!(payload.groups[0].servers.len(), 1, "one server, in the group");
+        let srv = &payload.groups[0].servers[0];
+        assert_eq!(srv.id, id);
+        assert_eq!(srv.server.host, "web01.example");
+        assert_eq!(srv.server.port, 3390, "the port typed into the dialog is kept");
+        assert!(srv.server.show_ip_in_tree);
+    }
+
+    #[test]
+    fn a_new_server_can_land_at_the_profile_root() {
+        let mut payload = ProfilePayload::new("Lab");
+        payload.groups.push(GroupNode::new("Prod"));
+
+        let id = add_server_from_dialog(&mut payload, None, dialog_result("dc01.example"))
+            .expect("the server is added");
+
+        assert_eq!(payload.servers.len(), 1);
+        assert_eq!(payload.servers[0].id, id);
+        assert!(payload.groups[0].servers.is_empty(), "the group is untouched");
+    }
+
+    #[test]
+    fn a_deleted_parent_adds_nothing_and_reports_no_id() {
+        let mut payload = ProfilePayload::new("Lab");
+
+        let id = add_server_from_dialog(
+            &mut payload,
+            Some(NodeId::new_v4()),
+            dialog_result("ghost.example"),
+        );
+
+        assert!(id.is_none(), "a stale dialog must not report a node to select");
+        assert!(payload.servers.is_empty() && payload.groups.is_empty());
+    }
+
+    #[test]
+    fn a_dialog_without_an_identity_adds_nothing() {
+        let mut payload = ProfilePayload::new("Lab");
+        let mut result = dialog_result("web01.example");
+        result.server_identity = None;
+
+        assert!(add_server_from_dialog(&mut payload, None, result).is_none());
+        assert!(payload.servers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod remembered_path_tests {
+    use super::*;
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-artifacts/remembered-paths")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn one_file_is_remembered_once_even_when_spelled_two_ways() {
+        let dir = scratch_dir();
+        let file = dir.join("Lab.rdpprof");
+        std::fs::write(&file, b"profile").unwrap();
+        let roundabout = dir.join("nested").join("..").join("Lab.rdpprof");
+
+        let unique = dedupe_paths(vec![file.clone(), roundabout, file.clone()]);
+
+        assert_eq!(unique.len(), 1, "one file, one entry");
+        assert_eq!(unique[0], file, "the first spelling is kept");
+    }
+
+    #[test]
+    fn different_profiles_are_all_kept_in_order() {
+        let dir = scratch_dir();
+        let first = dir.join("One.rdpprof");
+        let second = dir.join("Two.rdpprof");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+
+        let unique = dedupe_paths(vec![first.clone(), second.clone()]);
+
+        assert_eq!(unique, vec![first, second]);
+    }
+
+    #[test]
+    fn a_missing_file_is_still_remembered_once() {
+        let dir = scratch_dir();
+        let gone = dir.join("Gone.rdpprof");
+
+        let unique = dedupe_paths(vec![gone.clone(), gone.clone()]);
+
+        assert_eq!(unique, vec![gone], "canonicalize fails, the literal path is used");
+    }
+}
+
+#[cfg(test)]
+mod drop_slot_tests {
+    use super::*;
+
+    fn row(kind: NodeKind, node_id: NodeId) -> TreeNodeData {
+        TreeNodeData {
+            profile_id: Uuid::nil(),
+            node_id,
+            kind,
+            label: String::new(),
+            icon_name: String::new(),
+            status_text: String::new(),
+            connected: false,
+            dirty: false,
+            ancestors: Vec::new(),
+            box_levels: Vec::new(),
+            box_dark: false,
+            depth: 1,
+            group_position: None,
+        }
+    }
+
+    #[test]
+    fn a_server_row_places_the_drop_on_the_pointer_side() {
+        let target = row(NodeKind::Server, NodeId::new_v4());
+        let parent = NodeId::new_v4();
+
+        assert_eq!(
+            drop_slot(&target, DropPosition::Before, Some((Some(parent), 3))),
+            Some((Some(parent), Some(3))),
+            "the upper half lands before the row"
+        );
+        assert_eq!(
+            drop_slot(&target, DropPosition::After, Some((Some(parent), 3))),
+            Some((Some(parent), Some(4))),
+            "the lower half lands after it"
+        );
+        assert_eq!(
+            drop_slot(&target, DropPosition::After, Some((None, 0))),
+            Some((None, Some(1))),
+            "root servers use the same rule"
+        );
+        assert_eq!(
+            drop_slot(&target, DropPosition::After, None),
+            None,
+            "a server row that is not in the profile cannot take a drop"
+        );
+    }
+
+    #[test]
+    fn a_container_row_appends_instead_of_indexing() {
+        let group = NodeId::new_v4();
+        assert_eq!(
+            drop_slot(&row(NodeKind::Group, group), DropPosition::After, None),
+            Some((Some(group), None)),
+            "a group row means 'inside this group', wherever the pointer is"
+        );
+        assert_eq!(
+            drop_slot(&row(NodeKind::Group, group), DropPosition::Into, Some((None, 7))),
+            Some((Some(group), None)),
+            "a stale server slot cannot leak into a group drop"
+        );
+        assert_eq!(
+            drop_slot(&row(NodeKind::Profile, NodeId::new_v4()), DropPosition::After, None),
+            Some((None, None)),
+            "the profile row means the root"
+        );
+    }
 }

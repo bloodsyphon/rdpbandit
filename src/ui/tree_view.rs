@@ -11,20 +11,281 @@ use uuid::Uuid;
 
 static CTX_MENU_CSS_ONCE: Once = Once::new();
 
+/// Horizontal inset of the outermost box, in pixels.
+const BOX_OUTSET: f64 = 2.0;
+/// Extra inset per nesting level, so an inner box stays visible inside its parent.
+const BOX_NESTING_STEP: f64 = 6.0;
+/// Corner radius of a box.
+const BOX_RADIUS: f64 = 6.0;
+/// Boxes are painted solid: a translucent band made nested boxes read as muddy overlap.
+/// Legibility is handled by choosing the row text color from the box brightness instead.
+const BOX_ALPHA: f64 = 1.0;
+
+/// The tree paints its own background bands, so every layer above the canvas must be see-through.
+const TREE_VIEW_CSS: &str = "
+.bandit-tree-view, .bandit-tree-view scrolledwindow, .bandit-tree-view listview,
+.bandit-tree-view listview > row, .bandit-tree-view listitem {
+    background-color: transparent;
+}
+.bandit-tree-view listview > row:selected {
+    background-color: alpha(@theme_selected_bg_color, 0.55);
+}
+.bandit-tree-view listview > row:hover {
+    background-color: alpha(@theme_fg_color, 0.06);
+}
+.bandit-tree-view .box-dark label {
+    color: rgba(255, 255, 255, 0.94);
+}
+.bandit-tree-view .box-dark .caption {
+    color: rgba(255, 255, 255, 0.72);
+}
+";
+
+/// Record every colored Group so the painter can look its color up by id.
+fn collect_box_colors(
+    profile_id: Uuid,
+    group: &GroupNode,
+    colors: &mut std::collections::HashMap<(Uuid, NodeId), BoxColor>,
+) {
+    if let Some(color) = group.box_color {
+        // Keyed by profile as well as node: two open files can legitimately contain the same
+        // group id (a copied profile), and they must not share a colour.
+        colors.insert((profile_id, group.id), color);
+    }
+    for sub in &group.groups {
+        collect_box_colors(profile_id, sub, colors);
+    }
+}
+
+/// Distance between the start of one dot and the start of the next, in canvas pixels.
+///
+/// `1 on, 3 off`: dense enough to read as a line, loose enough not to look like a rule.
+const GUIDE_PERIOD: f64 = 4.0;
+/// Opacity of the dots against the theme foreground color.
+const GUIDE_ALPHA: f64 = 0.30;
+
+thread_local! {
+    // Live canvases, so a preference change can repaint trees that are already on screen.
+    static GUIDE_CANVASES: RefCell<Vec<gtk4::glib::WeakRef<gtk4::DrawingArea>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    // Payload of the drag in flight. GTK's `enter` gives no data, so the highlight has to
+    // look up what is being dragged before it can say whether this row would accept it.
+    static ACTIVE_DRAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Repaint every live tree after an appearance preference changed.
+pub fn repaint_all_trees() {
+    GUIDE_CANVASES.with(|canvases| {
+        canvases.borrow_mut().retain(|weak| {
+            let Some(canvas) = weak.upgrade() else {
+                return false;
+            };
+            canvas.queue_draw();
+            true
+        });
+    });
+}
+
+fn register_guide_canvas(canvas: &gtk4::DrawingArea) {
+    GUIDE_CANVASES.with(|canvases| canvases.borrow_mut().push(canvas.downgrade()));
+}
+
+/// One visible row as the guide painter sees it: where its nesting slots are and where it is.
+#[derive(Debug, Clone)]
+struct GuideRow {
+    slots: Vec<GuideSlot>,
+    y: f64,
+    height: f64,
+    /// Enclosing Groups, outermost first: the guide for a level belongs to one of them.
+    ancestors: Vec<NodeId>,
+}
+
+/// One of GTK's nesting slots for a row, in canvas coordinates.
+///
+/// `arrow` marks the expand/collapse triangle; a leaf row gets a bare indent in the same
+/// place. A column belongs under the triangle, so an arrow always wins over an indent.
+#[derive(Debug, Clone, Copy)]
+struct GuideSlot {
+    x: f64,
+    arrow: bool,
+}
+
+/// One nesting level's dots: a column spanning the rows that share one ancestor at that level.
+///
+/// A level can produce several runs — sibling subtrees do not share a line — so this is not
+/// "one run per level".
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GuideRun {
+    level: usize,
+    x: f64,
+    y: f64,
+    height: f64,
+}
+
+/// Turn visible rows into one run per visible subtree at each nesting level.
+///
+/// The run ends at the bottom edge of the last row inside it, which keeps the dots
+/// from dangling beside the next sibling, and it is anchored to the run rather than to each
+/// row so the pattern never restarts mid-line (that is what makes per-row dashes look broken).
+fn guide_runs(rows: &[GuideRow]) -> Vec<GuideRun> {
+    let max_depth = rows.iter().map(|row| row.ancestors.len()).max().unwrap_or(0);
+    let mut columns: Vec<Option<GuideSlot>> = vec![None; max_depth];
+    for row in rows {
+        // Level L runs beside descendants but aligns with their ancestor's arrow at slot L.
+        // If the ancestor scrolls away, its descendants still reserve that slot.
+        for (column, slot) in columns.iter_mut().zip(&row.slots) {
+            if column.is_none_or(|current| !current.arrow && slot.arrow) {
+                *column = Some(*slot);
+            }
+        }
+    }
+
+    let mut runs = Vec::new();
+    for (level, column) in columns.into_iter().enumerate() {
+        let Some(GuideSlot { x, .. }) = column else {
+            continue;
+        };
+        // One stroke per ancestor: consecutive rows under the same Group continue the run,
+        // and a row shallower than this level ends it instead of bridging to the next
+        // subtree.
+        let mut open: Option<(NodeId, f64, f64)> = None;
+        for row in rows {
+            match row.ancestors.get(level) {
+                Some(ancestor) => match open {
+                    Some((current, start, _)) if current == *ancestor => {
+                        open = Some((current, start, row.y + row.height));
+                    }
+                    _ => {
+                        flush_run(&mut runs, &mut open, level, x);
+                        open = Some((*ancestor, row.y, row.y + row.height));
+                    }
+                },
+                None => flush_run(&mut runs, &mut open, level, x),
+            }
+        }
+        flush_run(&mut runs, &mut open, level, x);
+    }
+    runs
+}
+
+/// Turn the run being built, if any, into a guide line.
+fn flush_run(
+    runs: &mut Vec<GuideRun>,
+    open: &mut Option<(NodeId, f64, f64)>,
+    level: usize,
+    x: f64,
+) {
+    if let Some((_, start, end)) = open.take()
+        && end - start >= 1.0
+    {
+        runs.push(GuideRun {
+            level,
+            x,
+            y: start,
+            height: end - start,
+        });
+    }
+}
+
+/// Measure GTK's nesting slots for one row.
+///
+/// `GtkTreeExpander` builds one child per nesting level — an "indent" box, then either an
+/// "expander" (the triangle) or a leaf's "indent" — ordered outermost first. Measuring
+/// those children is what keeps the dots under the triangles: the row's own box starts after
+/// them, so anchoring on it put every column one arrow-width to the right.
+fn guide_slots(expander: &gtk4::TreeExpander, canvas: &impl IsA<gtk4::Widget>) -> Vec<GuideSlot> {
+    let mut slots = Vec::new();
+    let mut child = expander.first_child();
+    while let Some(slot) = child {
+        let arrow = match slot.css_name().as_str() {
+            "expander" => true,
+            "indent" => false,
+            _ => break,
+        };
+        let Some(bounds) = slot.compute_bounds(canvas) else {
+            break;
+        };
+        if bounds.width() <= 0.0 {
+            break;
+        }
+        slots.push(GuideSlot {
+            x: f64::from(bounds.x() + bounds.width() / 2.0),
+            arrow,
+        });
+        child = slot.next_sibling();
+    }
+    slots
+}
+
+/// Draw one level's dots as a single dashed stroke.
+///
+/// The dash phase is anchored at the top of the run, not at each row, so the spacing stays
+/// even for the whole subtree no matter where the rows fall.
+fn draw_guide(cr: &gtk4::cairo::Context, run: &GuideRun, fg: (f64, f64, f64)) {
+    // Half-pixel only across the line, so the column is one pixel wide; along the line the
+    // path has to start and end on whole pixels or each 1px dot smears across two rows.
+    let x = run.x.floor() + 0.5;
+    let top = run.y.floor();
+    let bottom = (run.y + run.height).floor();
+    cr.set_source_rgba(fg.0, fg.1, fg.2, GUIDE_ALPHA);
+    cr.set_line_width(1.0);
+    cr.set_dash(&[1.0, GUIDE_PERIOD - 1.0], 0.0);
+    cr.move_to(x, top);
+    cr.line_to(x, bottom);
+    let _ = cr.stroke();
+    cr.set_dash(&[], 0.0);
+}
+
+/// Paint the dotted guides behind the rows, when the preference is on.
+fn draw_tree_guides(
+    cr: &gtk4::cairo::Context,
+    scrolled: &gtk4::ScrolledWindow,
+    rows: &RowRegistry,
+    fg: (f64, f64, f64),
+    height: i32,
+) {
+    if !crate::ui::appearance::stored_guide_lines() {
+        return;
+    }
+    let mut visible: Vec<GuideRow> = Vec::new();
+    for (expander, _row_box, data) in rows.borrow().values() {
+        let Some(expander) = expander.upgrade() else {
+            continue;
+        };
+        if !expander.is_mapped() {
+            continue;
+        }
+        let Some(bounds) = expander.compute_bounds(scrolled) else {
+            continue;
+        };
+        let y = f64::from(bounds.y());
+        let row_height = f64::from(bounds.height());
+        if y > f64::from(height) || y + row_height < 0.0 {
+            continue;
+        }
+        visible.push(GuideRow {
+            slots: guide_slots(&expander, scrolled),
+            y,
+            height: row_height,
+            ancestors: data.ancestors.clone(),
+        });
+    }
+    visible.sort_by(|a, b| a.y.total_cmp(&b.y));
+    for run in guide_runs(&visible) {
+        draw_guide(cr, &run, fg);
+    }
+}
+
 fn ensure_row_css() {
     ROW_CSS_ONCE.call_once(|| {
         let Some(display) = gdk::Display::default() else {
             return;
         };
         let provider = gtk4::CssProvider::new();
-        provider.load_from_string(
-            "label.status-dot {
-    color: @success_color;
-    font-size: 7px;
-    margin: 0 1px 0 0;
-    padding: 0;
-}",
-        );
+        provider.load_from_string(&format!("{ROW_BASE_CSS}\n{TREE_VIEW_CSS}"));
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -32,6 +293,30 @@ fn ensure_row_css() {
         );
     });
 }
+
+const ROW_BASE_CSS: &str = "label.status-dot {
+    color: @success_color;
+    font-size: 7px;
+    margin: 0 1px 0 0;
+    padding: 0;
+}
+.drop-target {
+    background-color: alpha(@theme_selected_bg_color, 0.22);
+    border-radius: 4px;
+}
+/* A container takes the node inside it. */
+.drop-into {
+    outline: 1px solid alpha(@theme_selected_bg_color, 0.75);
+    outline-offset: -1px;
+}
+/* A server row is a slot: the edge nearest the pointer shows which side it lands on. */
+.drop-before {
+    box-shadow: inset 0 2px 0 alpha(@theme_selected_bg_color, 0.95);
+}
+.drop-after {
+    box-shadow: inset 0 -2px 0 alpha(@theme_selected_bg_color, 0.95);
+}";
+
 
 static ROW_CSS_ONCE: Once = Once::new();
 
@@ -68,7 +353,7 @@ popover.rdp-context-menu separator {
 }
 
 use crate::crypto::OpenProfile;
-use crate::model::{GroupNode, NodeId, NodeKind};
+use crate::model::{BoxColor, GroupNode, NodeId, NodeKind};
 use crate::rdp::{SessionManager, SessionStatus};
 
 /// Snapshot of a single node displayed in the left tree view.
@@ -82,6 +367,93 @@ pub struct TreeNodeData {
     pub status_text: String,
     pub connected: bool,
     pub dirty: bool,
+    /// One entry per colored Group enclosing this row, outermost first.
+    pub box_levels: Vec<BoxLevel>,
+    /// `true` when the innermost box is dark enough that row text must be light.
+    pub box_dark: bool,
+    /// Nesting depth: the Profile is 0, its children 1, and so on.
+    pub depth: usize,
+    /// Enclosing Groups, outermost first. The guide line for a level belongs to one ancestor,
+    /// so two sibling subtrees must not share a stroke.
+    pub ancestors: Vec<NodeId>,
+    /// For a Group, its position among its siblings and how many there are, so the
+    /// move-up / move-down entries can be hidden when they would do nothing.
+    pub group_position: Option<(usize, usize)>,
+}
+
+/// One colored box that passes through a row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxLevel {
+    /// The profile the Group belongs to.
+    pub profile_id: Uuid,
+    /// The Group that owns the box.
+    pub group_id: NodeId,
+    /// `true` on the group's own row, where the box starts.
+    pub top: bool,
+    /// `true` on the last visible row the group covers, where the box ends.
+    pub bottom: bool,
+}
+
+/// Encode the drag payload that moves a node: `<profile uuid>|<node uuid>|<kind>`.
+///
+/// The kind travels with the payload because whether a target is legal depends on what is
+/// being dragged: a Server can slot between servers, a Group cannot.
+fn drag_payload(profile_id: Uuid, node_id: NodeId, kind: NodeKind) -> String {
+    let kind = match kind {
+        NodeKind::Profile => "profile",
+        NodeKind::Group => "group",
+        NodeKind::Server => "server",
+    };
+    format!("{profile_id}|{node_id}|{kind}")
+}
+
+/// Decode a drag payload produced by [`drag_payload`], rejecting anything malformed.
+fn parse_drag_payload(raw: &str) -> Option<(Uuid, NodeId, NodeKind)> {
+    let mut parts = raw.split('|');
+    let profile = Uuid::parse_str(parts.next()?).ok()?;
+    let node = Uuid::parse_str(parts.next()?).ok()?;
+    let kind = match parts.next()? {
+        "group" => NodeKind::Group,
+        "server" => NodeKind::Server,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((profile, node, kind))
+}
+
+/// Decide whether dropping `payload` onto `target` is a move, and which node moves.
+///
+/// Never across profiles, never onto itself. A Server may land on any row of its own profile
+/// (the pointer's half decides above/below). A Group may only land in a container — the
+/// Profile row or another Group — and never inside its own subtree, which would make it its
+/// own parent.
+fn drop_action(payload: &str, target: &TreeNodeData) -> Option<NodeId> {
+    let (source_profile, source_id, source_kind) = parse_drag_payload(payload)?;
+    if target.profile_id != source_profile || target.node_id == source_id {
+        return None;
+    }
+    match source_kind {
+        NodeKind::Server => Some(source_id),
+        NodeKind::Group => {
+            if target.kind == NodeKind::Server {
+                return None;
+            }
+            if target.ancestors.contains(&source_id) {
+                return None;
+            }
+            Some(source_id)
+        }
+        NodeKind::Profile => None,
+    }
+}
+
+/// Remove every class a drop highlight can add.
+fn clear_drop_classes(row: &gtk4::Widget) {
+    for class in ["drop-target", "drop-into", "drop-before", "drop-after"] {
+        row.remove_css_class(class);
+    }
 }
 
 fn row_texts(data: &TreeNodeData) -> (String, String) {
@@ -94,6 +466,143 @@ fn row_texts(data: &TreeNodeData) -> (String, String) {
         NodeKind::Server if data.connected => (data.label.clone(), String::new()),
         _ => (data.label.clone(), data.status_text.clone()),
     }
+}
+
+/// Live row expanders keyed by pointer, so painting can find each visible row's geometry.
+type RowRegistry = Rc<
+    RefCell<
+        std::collections::HashMap<
+            usize,
+            (
+                gtk4::glib::WeakRef<gtk4::TreeExpander>,
+                gtk4::glib::WeakRef<gtk4::Box>,
+                TreeNodeData,
+            ),
+        >,
+    >,
+>;
+
+/// One visible row's vertical extent, in canvas coordinates, with the boxes passing through it.
+#[derive(Debug, Clone)]
+struct RowBand {
+    levels: Vec<BoxLevel>,
+    y: f64,
+    height: f64,
+}
+
+/// One box ready to paint: group id, rect, and nesting depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BoxRect {
+    key: (Uuid, NodeId),
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    /// `true` only when the box's own first row is on screen, so a box that continues above
+    /// the viewport does not grow a rounded cap at an edge that is not really its end.
+    rounded_top: bool,
+    /// Same for the last row.
+    rounded_bottom: bool,
+}
+
+/// Merge row bands into one rectangle per box.
+///
+/// Rows arrive in visual order. A box spans from its first row to its last, and its horizontal
+/// inset grows with nesting depth so an inner box never covers an outer box's edges.
+fn box_rects(bands: &[RowBand], width: f64) -> Vec<BoxRect> {
+    let mut rects: Vec<BoxRect> = Vec::new();
+    for band in bands {
+        for (depth, level) in band.levels.iter().enumerate() {
+            let inset = BOX_OUTSET + BOX_NESTING_STEP * depth as f64;
+            if width <= inset * 2.0 + 1.0 {
+                continue;
+            }
+            let rect = BoxRect {
+                key: (level.profile_id, level.group_id),
+                x: inset,
+                y: band.y,
+                width: width - inset * 2.0,
+                height: band.height,
+                rounded_top: level.top,
+                rounded_bottom: level.bottom,
+            };
+            match rects.iter_mut().find(|existing| existing.key == rect.key) {
+                Some(existing) => {
+                    let bottom = f64::max(existing.y + existing.height, rect.y + rect.height);
+                    existing.y = f64::min(existing.y, rect.y);
+                    existing.height = bottom - existing.y;
+                    existing.rounded_top |= rect.rounded_top;
+                    existing.rounded_bottom |= rect.rounded_bottom;
+                }
+                None => rects.push(rect),
+            }
+        }
+    }
+    rects
+}
+
+/// Collect the visible rows and paint every box behind them.
+fn draw_group_boxes(
+    cr: &gtk4::cairo::Context,
+    _canvas: &gtk4::DrawingArea,
+    _list_view: &gtk4::ListView,
+    scrolled: &gtk4::ScrolledWindow,
+    colors: &RefCell<std::collections::HashMap<(Uuid, NodeId), BoxColor>>,
+    rows: &RowRegistry,
+    width: i32,
+    height: i32,
+) {
+    let mut bands: Vec<RowBand> = Vec::new();
+    for (expander, _row_box, data) in rows.borrow().values() {
+        if data.box_levels.is_empty() {
+            continue;
+        }
+        let Some(expander) = expander.upgrade() else {
+            continue;
+        };
+        let Some(bounds) = expander.compute_bounds(scrolled) else {
+            continue;
+        };
+        let y = f64::from(bounds.y());
+        let row_height = f64::from(bounds.height());
+        if y > f64::from(height) || y + row_height < 0.0 {
+            continue;
+        }
+        bands.push(RowBand {
+            levels: data.box_levels.clone(),
+            y,
+            height: row_height,
+        });
+    }
+    let colors = colors.borrow();
+    for rect in box_rects(&bands, f64::from(width)) {
+        if let Some(color) = colors.get(&rect.key) {
+            draw_box(cr, &rect, *color);
+        }
+    }
+}
+
+/// Paint every box with a rounded tint, behind the row contents.
+fn draw_box(cr: &gtk4::cairo::Context, rect: &BoxRect, color: BoxColor) {
+    let [r, g, b] = [
+        f64::from(color.r) / 255.0,
+        f64::from(color.g) / 255.0,
+        f64::from(color.b) / 255.0,
+    ];
+    cr.set_source_rgba(r, g, b, BOX_ALPHA);
+    let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
+    let radius = BOX_RADIUS.min(w / 2.0).min(h / 2.0);
+    // Square caps on the edges that are not really the box's ends: a half-scrolled box has
+    // to look like it continues, because it does.
+    let top = if rect.rounded_top { radius } else { 0.0 };
+    let bottom = if rect.rounded_bottom { radius } else { 0.0 };
+    cr.new_sub_path();
+    cr.arc(x + w - top, y + top, top, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(x + w - bottom, y + h - bottom, bottom, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(x + bottom, y + h - bottom, bottom, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(x + top, y + top, top, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+    cr.close_path();
+    let _ = cr.fill();
 }
 
 fn bind_row_widgets(
@@ -116,20 +625,20 @@ fn bind_row_widgets(
         if data.kind == NodeKind::Profile {
             label.add_css_class("heading");
         }
-        // The dot slot is always present so every row keeps the same icon column.
-        dot.set_opacity(if data.kind == NodeKind::Server && data.connected {
-            1.0
-        } else {
-            0.0
-        });
+        // Only a Server can ever show a dot, so only a Server reserves the slot. Keeping it on
+        // group and profile rows pushed their icon and name a dot's width away from the arrow.
+        let is_server = data.kind == NodeKind::Server;
+        dot.set_visible(is_server);
+        dot.set_opacity(if is_server && data.connected { 1.0 } else { 0.0 });
         if !status_text.is_empty() {
             status.add_css_class("dim-label");
         }
     } else {
         label.set_text("");
         status.set_text("");
-        icon.clear();
+        dot.set_visible(false);
         dot.set_opacity(0.0);
+        icon.clear();
     }
 }
 
@@ -179,11 +688,24 @@ impl TreeNodeObject {
     }
 }
 
+/// Where a dropped row should land relative to the row it was dropped on.
+///
+/// Group rows only accept `Into` (a group is a container, not a slot between items), while
+/// Server rows are a horizontal line the pointer splits into `Before`/`After`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropPosition {
+    Into,
+    Before,
+    After,
+}
+
 /// Callback hooks emitted by user interactions in the tree view.
 pub struct TreeCallbacks {
     pub on_select: Box<dyn Fn(TreeNodeData)>,
     pub on_activate_server: Box<dyn Fn(TreeNodeData)>,
     pub on_context_action: Box<dyn Fn(TreeContextAction, TreeNodeData)>,
+    /// A row was dropped: `(source, drop target, position within the target's siblings)`.
+    pub on_move_node: Box<dyn Fn(TreeNodeData, TreeNodeData, DropPosition)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +724,12 @@ pub enum TreeContextAction {
     CloseProfile,
     DeleteNode,
     Properties,
+    CloneNode,
+    MoveNode,
+    MoveGroupUp,
+    MoveGroupDown,
+    /// Open the color picker for a Group's box.
+    SetBoxColor,
 }
 
 /// Collapsible Profile -> Group -> Server tree view using GTK4 `TreeListModel` + `ListView`.
@@ -210,6 +738,14 @@ pub struct ServerTreeView {
     root_store: gio::ListStore,
     selection: gtk4::SingleSelection,
     list_view: gtk4::ListView,
+    overlay: gtk4::Overlay,
+    canvas: gtk4::DrawingArea,
+    /// Kept so the test accessors measure rows in the same space the painter uses.
+    #[allow(dead_code)]
+    scrolled: gtk4::ScrolledWindow,
+    box_colors: Rc<RefCell<std::collections::HashMap<(Uuid, NodeId), BoxColor>>>,
+    #[allow(dead_code)]
+    rows: RowRegistry,
     callbacks: Rc<RefCell<Option<Rc<TreeCallbacks>>>>,
     active_popover: Rc<RefCell<Option<gtk4::Popover>>>,
     refreshing: Rc<Cell<bool>>,
@@ -225,12 +761,14 @@ impl ServerTreeView {
             item.downcast_ref::<TreeNodeObject>()
                 .and_then(TreeNodeObject::children_model)
         });
-        let selection = gtk4::SingleSelection::new(Some(tree_model));
+        let selection = gtk4::SingleSelection::new(Some(tree_model.clone()));
         selection.set_autoselect(false);
         selection.set_can_unselect(true);
 
         let callbacks: Rc<RefCell<Option<Rc<TreeCallbacks>>>> = Rc::new(RefCell::new(None));
         let active_popover: Rc<RefCell<Option<gtk4::Popover>>> = Rc::new(RefCell::new(None));
+        let rows: RowRegistry = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let box_canvas = gtk4::DrawingArea::new();
         let factory = gtk4::SignalListItemFactory::new();
 
         factory.connect_setup({
@@ -245,10 +783,13 @@ impl ServerTreeView {
                 let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 hbox.set_margin_top(2);
                 hbox.set_margin_bottom(2);
+                // Hidden until a bind says otherwise: `bind_row_widgets` shows it only on
+                // Server rows, and an unbound row must not claim the slot.
                 let dot = gtk4::Label::new(Some("●"));
                 dot.add_css_class("status-dot");
                 dot.set_valign(gtk4::Align::Center);
                 dot.set_opacity(0.0);
+                dot.set_visible(false);
                 let icon = gtk4::Image::new();
                 let label = gtk4::Label::new(None);
                 label.set_xalign(0.0);
@@ -298,10 +839,133 @@ impl ServerTreeView {
                     }
                 });
                 expander.add_controller(gesture);
+
+                // Drag a row onto a Group or the Profile row to move it there.
+                let drag = gtk4::DragSource::new();
+                drag.set_actions(gdk::DragAction::MOVE);
+                let item_weak_drag = list_item.downgrade();
+                drag.connect_prepare(move |_, _, _| {
+                    let li = item_weak_drag.upgrade()?;
+                    let row = li.item().and_downcast::<gtk4::TreeListRow>()?;
+                    let node = row.item().and_downcast::<TreeNodeObject>()?;
+                    let data = node.data()?;
+                    // The profile is the container for everything else; it has nowhere to go.
+                    if data.kind == NodeKind::Profile {
+                        return None;
+                    }
+                    let payload = drag_payload(data.profile_id, data.node_id, data.kind);
+                    ACTIVE_DRAG.with(|active| *active.borrow_mut() = Some(payload.clone()));
+                    Some(gdk::ContentProvider::for_value(&payload.to_value()))
+                });
+                drag.connect_drag_end(|_, _, _| {
+                    ACTIVE_DRAG.with(|active| *active.borrow_mut() = None);
+                });
+                expander.add_controller(drag);
+
+                let drop = gtk4::DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+                let item_weak_drop = list_item.downgrade();
+                let callbacks_drop = Rc::clone(&callbacks);
+                {
+                    // Highlight the row that would receive the node, so the target is
+                    // visible. A Server row is a valid slot: the pointer's half of the row
+                    // decides whether the node lands above or below it.
+                    let item_weak_enter = list_item.downgrade();
+                    let expander_enter = expander.clone();
+                    drop.connect_enter(move |_, _, y| {
+                        let target = item_weak_enter
+                            .upgrade()
+                            .and_then(|li| li.item())
+                            .and_downcast::<gtk4::TreeListRow>()
+                            .and_then(|row| row.item())
+                            .and_downcast::<TreeNodeObject>()
+                            .and_then(|node| node.data());
+                        // Only highlight a row the drop would actually be accepted on.
+                        let accepted = ACTIVE_DRAG
+                            .with(|active| active.borrow().clone())
+                            .zip(target)
+                            .and_then(|(payload, target)| {
+                                drop_action(&payload, &target).map(|_| target)
+                            });
+                        let Some(target) = accepted else {
+                            return gdk::DragAction::empty();
+                        };
+                        if let Some(row_widget) = expander_enter.parent() {
+                            clear_drop_classes(&row_widget);
+                            row_widget.add_css_class("drop-target");
+                            // Tell the user where the node will land: inside a container row,
+                            // or on one side of a server slot.
+                            let side = if target.kind == NodeKind::Server {
+                                if y < f64::from(expander_enter.height()) / 2.0 {
+                                    "drop-before"
+                                } else {
+                                    "drop-after"
+                                }
+                            } else {
+                                "drop-into"
+                            };
+                            row_widget.add_css_class(side);
+                        }
+                        gdk::DragAction::MOVE
+                    });
+                }
+                {
+                    let expander_leave = expander.clone();
+                    drop.connect_leave(move |_| {
+                        if let Some(row_widget) = expander_leave.parent() {
+                            clear_drop_classes(&row_widget);
+                        }
+                    });
+                }
+                let expander_drop = expander.clone();
+                drop.connect_drop(move |_, value, _, y| {
+                    if let Some(row_widget) = expander_drop.parent() {
+                        clear_drop_classes(&row_widget);
+                    }
+                    let Ok(payload) = value.get::<String>() else {
+                        return false;
+                    };
+                    let Some(li) = item_weak_drop.upgrade() else {
+                        return false;
+                    };
+                    let Some(row) = li.item().and_downcast::<gtk4::TreeListRow>() else {
+                        return false;
+                    };
+                    let Some(node_obj) = row.item().and_downcast::<TreeNodeObject>() else {
+                        return false;
+                    };
+                    let Some(target) = node_obj.data() else {
+                        return false;
+                    };
+                    let Some(source_id) = drop_action(&payload, &target) else {
+                        return false;
+                    };
+                    let Some(cb) = callbacks_drop.borrow().as_ref().cloned() else {
+                        return false;
+                    };
+                    let source = TreeNodeData {
+                        node_id: source_id,
+                        ..target.clone()
+                    };
+                    // A group row is a container; a server row is a slot between items,
+                    // and the pointer's half of the row decides on which side.
+                    let position = if target.kind == NodeKind::Group {
+                        DropPosition::Into
+                    } else if y < f64::from(expander_drop.height()) / 2.0 {
+                        DropPosition::Before
+                    } else {
+                        DropPosition::After
+                    };
+                    (cb.on_move_node)(source, target, position);
+                    true
+                });
+                expander.add_controller(drop);
             }
         });
 
-        factory.connect_bind(|_, obj| {
+        factory.connect_bind({
+            let rows = Rc::clone(&rows);
+            let canvas_for_paint = box_canvas.downgrade();
+            move |_, obj| {
             let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>() else {
                 return;
             };
@@ -331,33 +995,137 @@ impl ServerTreeView {
                 .and_then(|r| r.item())
                 .and_downcast::<TreeNodeObject>()
                 .and_then(|n| n.data());
+            if let Some(data) = data.as_ref() {
+                rows.borrow_mut().insert(
+                    expander.as_ptr() as usize,
+                    (expander.downgrade(), hbox.downgrade(), data.clone()),
+                );
+            }
+            match data.as_ref() {
+                Some(data) if data.box_dark => expander.add_css_class("box-dark"),
+                _ => expander.remove_css_class("box-dark"),
+            }
             bind_row_widgets(&dot, &label, &status, &icon, data);
+            if let Some(canvas) = canvas_for_paint.upgrade() {
+                canvas.queue_draw();
+            }
+            }
         });
 
-        factory.connect_unbind(|_, obj| {
-            if let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>()
-                && let Some(expander) = list_item.child().and_downcast::<gtk4::TreeExpander>()
-            {
-                expander.set_list_row(None::<&gtk4::TreeListRow>);
+        factory.connect_unbind({
+            let rows = Rc::clone(&rows);
+            move |_, obj| {
+                if let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>()
+                    && let Some(expander) = list_item.child().and_downcast::<gtk4::TreeExpander>()
+                {
+                    rows.borrow_mut().remove(&(expander.as_ptr() as usize));
+                    expander.set_list_row(None::<&gtk4::TreeListRow>);
+                }
             }
         });
 
         let list_view = gtk4::ListView::new(Some(selection.clone()), Some(factory));
         list_view.set_single_click_activate(false);
+        list_view.add_css_class("bandit-tree-view");
+
+        let scrolled = gtk4::ScrolledWindow::new();
+        scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scrolled.set_vexpand(true);
+        scrolled.set_hexpand(true);
+        scrolled.add_css_class("bandit-tree-view");
+        scrolled.set_child(Some(&list_view));
+
+        let canvas = box_canvas;
+        canvas.set_hexpand(true);
+        canvas.set_vexpand(true);
+        canvas.set_can_target(false);
+        canvas.add_css_class("bandit-tree-view");
+
+        register_guide_canvas(&canvas);
+
+        let overlay = gtk4::Overlay::new();
+        overlay.set_child(Some(&canvas));
+        overlay.add_overlay(&scrolled);
+        overlay.set_vexpand(true);
+        overlay.set_hexpand(true);
+        overlay.add_css_class("bandit-tree-view");
+
+        let box_colors: Rc<RefCell<std::collections::HashMap<(Uuid, NodeId), BoxColor>>> =
+            Rc::new(RefCell::new(std::collections::HashMap::new()));
+
+        {
+            let canvas_weak = canvas.downgrade();
+            let view_weak = list_view.downgrade();
+            let scrolled_weak = scrolled.downgrade();
+            let colors = Rc::clone(&box_colors);
+            let registry = Rc::clone(&rows);
+            canvas.set_draw_func(move |area, cr, width, height| {
+                let (Some(canvas), Some(list_view), Some(scrolled)) = (
+                    canvas_weak.upgrade(),
+                    view_weak.upgrade(),
+                    scrolled_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                draw_group_boxes(
+                    cr, &canvas, &list_view, &scrolled, &colors, &registry, width, height,
+                );
+                let fg = area.color();
+                draw_tree_guides(
+                    cr,
+                    &scrolled,
+                    &registry,
+                    (
+                        f64::from(fg.red()),
+                        f64::from(fg.green()),
+                        f64::from(fg.blue()),
+                    ),
+                    height,
+                );
+            });
+        }
+
+        {
+            let canvas_weak = canvas.downgrade();
+            scrolled.vadjustment().connect_value_changed(move |_| {
+                if let Some(canvas) = canvas_weak.upgrade() {
+                    canvas.queue_draw();
+                }
+            });
+        }
+
+        // Expanding or collapsing changes which rows exist, so the boxes must be repainted once
+        // the new rows have been bound and allocated.
+        {
+            let canvas_weak = canvas.downgrade();
+            tree_model.connect_items_changed(move |_, _, _, _| {
+                if let Some(canvas) = canvas_weak.upgrade() {
+                    let canvas = canvas.clone();
+                    gtk4::glib::idle_add_local_once(move || {
+                        canvas.queue_draw();
+                    });
+                }
+            });
+        }
 
         Self {
             root_store,
             selection,
             list_view,
+            overlay,
+            canvas,
+            scrolled,
+            box_colors,
+            rows,
             callbacks,
             active_popover,
             refreshing: Rc::new(Cell::new(false)),
         }
     }
 
-    #[must_use]
-    pub fn widget(&self) -> &gtk4::ListView {
-        &self.list_view
+
+    pub fn widget(&self) -> &gtk4::Overlay {
+        &self.overlay
     }
 
     pub fn set_callbacks(&self, cb: TreeCallbacks) {
@@ -391,6 +1159,71 @@ impl ServerTreeView {
         });
     }
 
+    /// Every row that currently carries a box, as `(label, levels)`.
+    #[cfg(test)]
+    pub(crate) fn row_boxes(&self) -> Vec<(String, Vec<BoxLevel>)> {
+        self.rows
+            .borrow()
+            .values()
+            .map(|(_, _, data)| (data.label.clone(), data.box_levels.clone()))
+            .collect()
+    }
+
+    /// The rectangles the painter would draw right now, in row scroll-box coordinates.
+    #[cfg(test)]
+    pub(crate) fn painted_box_rects(&self, width: f64) -> Vec<(NodeId, f64, f64, f64, f64)> {
+        let mut bands = Vec::new();
+        let rows = self.rows.borrow();
+        for (expander, _icon, data) in rows.values() {
+            if data.box_levels.is_empty() {
+                continue;
+            }
+            let Some(expander) = expander.upgrade() else {
+                continue;
+            };
+            let Some(bounds) = expander.compute_bounds(&self.scrolled) else {
+                continue;
+            };
+            bands.push(RowBand {
+                levels: data.box_levels.clone(),
+                y: f64::from(bounds.y()),
+                height: f64::from(bounds.height()),
+            });
+        }
+        drop(rows);
+        box_rects(&bands, width)
+            .into_iter()
+            .map(|r| (r.key.1, r.x, r.y, r.width, r.height))
+            .collect()
+    }
+
+    /// The guide runs the painter would draw right now, as `(level, x, y, height)`.
+    #[cfg(test)]
+    pub(crate) fn painted_guides(&self) -> Vec<(usize, f64, f64, f64)> {
+        let rows = self.rows.borrow();
+        let mut visible: Vec<GuideRow> = Vec::new();
+        for (expander, _row_box, data) in rows.values() {
+            let Some(expander) = expander.upgrade() else {
+                continue;
+            };
+            let Some(bounds) = expander.compute_bounds(&self.scrolled) else {
+                continue;
+            };
+            visible.push(GuideRow {
+                slots: guide_slots(&expander, &self.scrolled),
+                y: f64::from(bounds.y()),
+                height: f64::from(bounds.height()),
+                ancestors: data.ancestors.clone(),
+            });
+        }
+        drop(rows);
+        visible.sort_by(|a, b| a.y.total_cmp(&b.y));
+        guide_runs(&visible)
+            .into_iter()
+            .map(|run| (run.level, run.x, run.y, run.height))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn profile_count(&self) -> u32 {
         self.root_store.n_items()
@@ -407,14 +1240,41 @@ impl ServerTreeView {
             pop.popdown();
         }
         self.refreshing.set(true);
+        {
+            let mut colors = self.box_colors.borrow_mut();
+            colors.clear();
+            for profile in profiles {
+                for group in &profile.payload.groups {
+                    collect_box_colors(profile.profile_id, group, &mut colors);
+                }
+            }
+        }
         self.root_store.remove_all();
         for profile in profiles {
             let children = gio::ListStore::new::<TreeNodeObject>();
-            for grp in &profile.payload.groups {
-                children.append(&build_group_node(profile.profile_id, grp, session_mgr));
+            for (index, grp) in profile.payload.groups.iter().enumerate() {
+                // The profile is the root of the ancestry chain, so `ancestors[level]` is
+                // the group at that depth for every row below it.
+                children.append(&build_group_node(
+                    profile.profile_id,
+                    grp,
+                    session_mgr,
+                    &[],
+                    1,
+                    index,
+                    profile.payload.groups.len(),
+                    &[profile.profile_id],
+                ));
             }
             for srv in &profile.payload.servers {
-                children.append(&build_server_node(profile.profile_id, srv, session_mgr));
+                children.append(&build_server_node(
+                    profile.profile_id,
+                    srv,
+                    session_mgr,
+                    &[],
+                    1,
+                    &[profile.profile_id],
+                ));
             }
             let root = TreeNodeObject::new(
                 TreeNodeData {
@@ -430,12 +1290,18 @@ impl ServerTreeView {
                     },
                     connected: false,
                     dirty: profile.dirty,
+                    ancestors: Vec::new(),
+                    box_levels: Vec::new(),
+                    box_dark: false,
+                    depth: 0,
+                    group_position: None,
                 },
                 Some(children),
             );
             self.root_store.append(&root);
         }
 
+        self.canvas.queue_draw();
         if let Some(target_id) = preserve_selected {
             let model = self.selection.model();
             if let Some(model) = model {
@@ -455,17 +1321,90 @@ impl ServerTreeView {
     }
 }
 
+/// Id of the last row this group's subtree renders, honouring collapsed groups.
+///
+/// Groups are appended before servers, so the deepest last child wins.
+fn last_rendered_descendant(group: &GroupNode) -> NodeId {
+    if group.expanded {
+        if let Some(last) = group.groups.last() {
+            return last_rendered_descendant(last);
+        }
+        if let Some(last) = group.servers.last() {
+            return last.id;
+        }
+    }
+    group.id
+}
+
+/// Whether text on this box color needs to be light.
+fn box_is_dark(color: BoxColor) -> bool {
+    let luminance =
+        0.299 * f64::from(color.r) + 0.587 * f64::from(color.g) + 0.114 * f64::from(color.b);
+    luminance < 140.0
+}
+
+/// The boxes drawn through one row, outermost first.
+///
+/// `chain` holds one entry per enclosing colored Group: its id, its color and the id of the
+/// last row it covers. `top` marks the group's own row; `bottom` marks the closing row.
+fn levels_for(
+    profile_id: Uuid,
+    chain: &[(NodeId, BoxColor, NodeId)],
+    row_id: NodeId,
+) -> Vec<BoxLevel> {
+    chain
+        .iter()
+        .map(|(group_id, _, last)| BoxLevel {
+            profile_id,
+            group_id: *group_id,
+            top: *group_id == row_id,
+            bottom: *last == row_id,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_group_node(
     profile_id: Uuid,
     group: &GroupNode,
     session_mgr: &SessionManager,
+    chain: &[(NodeId, BoxColor, NodeId)],
+    depth: usize,
+    index: usize,
+    sibling_count: usize,
+    parents: &[NodeId],
 ) -> TreeNodeObject {
+    let mut parents_here = parents.to_vec();
+    parents_here.push(group.id);
+    let mut chain_here = chain.to_vec();
+    if let Some(color) = group.box_color {
+        chain_here.push((group.id, color, last_rendered_descendant(group)));
+    }
+    let box_levels = levels_for(profile_id, &chain_here, group.id);
+    let box_dark = group.box_color.is_some_and(box_is_dark)
+        || (group.box_color.is_none() && chain.last().is_some_and(|(_, c, _)| box_is_dark(*c)));
     let children = gio::ListStore::new::<TreeNodeObject>();
-    for sub in &group.groups {
-        children.append(&build_group_node(profile_id, sub, session_mgr));
+    for (index, sub) in group.groups.iter().enumerate() {
+        children.append(&build_group_node(
+            profile_id,
+            sub,
+            session_mgr,
+            &chain_here,
+            depth + 1,
+            index,
+            group.groups.len(),
+            &parents_here,
+        ));
     }
     for srv in &group.servers {
-        children.append(&build_server_node(profile_id, srv, session_mgr));
+        children.append(&build_server_node(
+            profile_id,
+            srv,
+            session_mgr,
+            &chain_here,
+            depth + 1,
+            &parents_here,
+        ));
     }
     TreeNodeObject::new(
         TreeNodeData {
@@ -477,6 +1416,11 @@ fn build_group_node(
             status_text: String::new(),
             connected: false,
             dirty: false,
+            box_levels,
+            box_dark,
+            depth,
+            ancestors: parents.to_vec(),
+            group_position: Some((index, sibling_count)),
         },
         Some(children),
     )
@@ -486,6 +1430,9 @@ fn build_server_node(
     profile_id: Uuid,
     srv: &crate::model::ServerNode,
     session_mgr: &SessionManager,
+    chain: &[(NodeId, BoxColor, NodeId)],
+    depth: usize,
+    parents: &[NodeId],
 ) -> TreeNodeObject {
     let status = session_mgr.status(srv.id);
     let (connected, status_text) = match &status {
@@ -504,13 +1451,18 @@ fn build_server_node(
             status_text,
             connected,
             dirty: false,
+            box_levels: levels_for(profile_id, chain, srv.id),
+            box_dark: chain.last().is_some_and(|(_, color, _)| box_is_dark(*color)),
+            depth,
+            ancestors: parents.to_vec(),
+            group_position: None,
         },
         None,
     )
 }
 
 #[cfg(test)]
-mod presentation_tests {
+pub(crate) mod presentation_tests {
     use super::*;
 
     fn data(kind: NodeKind, label: &str, status: &str, connected: bool, dirty: bool) -> TreeNodeData {
@@ -523,7 +1475,208 @@ mod presentation_tests {
             status_text: status.to_owned(),
             connected,
             dirty,
+            box_levels: Vec::new(),
+            box_dark: false,
+            depth: 1,
+            ancestors: Vec::new(),
+            group_position: None,
         }
+    }
+
+    fn context_labels(kind: NodeKind, connected: bool) -> Vec<&'static str> {
+        let mut d = data(kind, "row", "", connected, false);
+        d.kind = kind;
+        context_menu_sections(&d)
+            .into_iter()
+            .flatten()
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn group_reorder_entries_only_appear_where_the_group_can_go() {
+        let labels_at = |index: usize, count: usize| -> Vec<&'static str> {
+            let mut d = data(NodeKind::Group, "row", "", false, false);
+            d.group_position = Some((index, count));
+            context_menu_sections(&d)
+                .into_iter()
+                .flatten()
+                .map(|(label, _)| label)
+                .collect()
+        };
+
+        let first = labels_at(0, 3);
+        assert!(!first.contains(&"Move Up"), "nothing above the first group: {first:?}");
+        assert!(first.contains(&"Move Down"), "it can move down: {first:?}");
+
+        let middle = labels_at(1, 3);
+        assert!(middle.contains(&"Move Up") && middle.contains(&"Move Down"));
+
+        let last = labels_at(2, 3);
+        assert!(last.contains(&"Move Up"), "it can move up: {last:?}");
+        assert!(!last.contains(&"Move Down"), "nothing below the last group: {last:?}");
+
+        let only = labels_at(0, 1);
+        assert!(
+            !only.contains(&"Move Up") && !only.contains(&"Move Down"),
+            "a lone group has nowhere to go: {only:?}"
+        );
+    }
+
+    #[test]
+    fn drag_payloads_round_trip_and_reject_junk() {
+        let profile = Uuid::new_v4();
+        let node = Uuid::new_v4();
+
+        for kind in [NodeKind::Group, NodeKind::Server] {
+            let payload = drag_payload(profile, node, kind);
+            assert_eq!(parse_drag_payload(&payload), Some((profile, node, kind)));
+        }
+        assert_eq!(
+            drag_payload(profile, node, NodeKind::Group),
+            format!("{profile}|{node}|group")
+        );
+        assert_eq!(parse_drag_payload(""), None);
+        assert_eq!(parse_drag_payload("not-a-uuid|also-not-a-uuid|group"), None);
+        assert_eq!(parse_drag_payload(&node.to_string()), None, "profile id is required");
+        assert_eq!(parse_drag_payload(&format!("{profile}|")), None);
+        assert_eq!(
+            parse_drag_payload(&format!("{profile}|{node}")),
+            None,
+            "the kind is required: a drag without it cannot be judged"
+        );
+        assert_eq!(
+            parse_drag_payload(&format!("{profile}|{node}|profile")),
+            None,
+            "the profile row is never dragged"
+        );
+        assert_eq!(parse_drag_payload(&format!("{profile}|{node}|group|extra")), None);
+    }
+
+    #[test]
+    fn context_menu_offers_clone_and_move_where_they_apply() {
+        let server = context_labels(NodeKind::Server, false);
+        assert!(server.contains(&"Clone"), "servers can be cloned: {server:?}");
+        assert!(server.contains(&"Move to..."), "servers can be moved: {server:?}");
+        assert_eq!(
+            server.iter().filter(|l| **l == "Clone").count(),
+            1,
+            "Clone appears once"
+        );
+
+        let group = context_labels(NodeKind::Group, false);
+        assert!(group.contains(&"Move to..."), "groups can be moved: {group:?}");
+        assert!(
+            !group.contains(&"Clone"),
+            "only servers can be cloned: {group:?}"
+        );
+
+        assert!(
+            group.contains(&"Colored Group Box..."),
+            "groups open the color picker from one entry: {group:?}"
+        );
+        assert!(
+            !group.iter().any(|label| label.starts_with("Box: ")),
+            "the palette rows are gone: {group:?}"
+        );
+
+        let profile = context_labels(NodeKind::Profile, false);
+        assert!(
+            !profile.contains(&"Move to...") && !profile.contains(&"Clone"),
+            "the profile itself is never moved or cloned: {profile:?}"
+        );
+    }
+
+    #[test]
+    fn a_box_only_rounds_the_ends_that_are_actually_on_screen() {
+        let profile = Uuid::new_v4();
+        let group = NodeId::new_v4();
+        let band = |top: bool, bottom: bool, y: f64| RowBand {
+            levels: vec![BoxLevel {
+                profile_id: profile,
+                group_id: group,
+                top,
+                bottom,
+            }],
+            y,
+            height: 24.0,
+        };
+
+        let whole = box_rects(&[band(true, false, 0.0), band(false, true, 24.0)], 200.0);
+        assert_eq!(whole.len(), 1);
+        assert!(whole[0].rounded_top && whole[0].rounded_bottom, "both ends are real");
+
+        let middle = box_rects(&[band(false, false, 0.0), band(false, false, 24.0)], 200.0);
+        assert_eq!(middle.len(), 1);
+        assert!(
+            !middle[0].rounded_top && !middle[0].rounded_bottom,
+            "a box scrolled out of view at both ends must not look finished"
+        );
+
+        let bottom_only = box_rects(&[band(false, true, 0.0)], 200.0);
+        assert_eq!(bottom_only.len(), 1);
+        assert!(!bottom_only[0].rounded_top, "the top is above the viewport");
+        assert!(bottom_only[0].rounded_bottom, "the last row is visible");
+    }
+
+    #[test]
+    fn a_box_covers_the_group_row_and_every_row_below_it() {
+        let mut outer = GroupNode::new("Outer");
+        outer.box_color = Some(BoxColor::new(0x35, 0x84, 0xe4));
+        let mut inner = GroupNode::new("Inner");
+        inner.box_color = Some(BoxColor::new(0x2e, 0xc4, 0x5e));
+        let first = crate::model::ServerNode::new("A", "a.example", 3389);
+        let second = crate::model::ServerNode::new("B", "b.example", 3389);
+        inner.servers = vec![first.clone(), second.clone()];
+        outer.servers = vec![crate::model::ServerNode::new("C", "c.example", 3389)];
+        let inner_color = inner.box_color.unwrap();
+        let inner_id = inner.id;
+        outer.groups = vec![inner];
+
+        let profile = Uuid::new_v4();
+        let closed = last_rendered_descendant(&outer);
+        assert_eq!(closed, second.id, "the box ends on the last row it covers");
+        let chain = vec![(outer.id, outer.box_color.unwrap(), closed)];
+
+        let group_levels = levels_for(profile, &chain, outer.id);
+        assert_eq!(group_levels.len(), 1);
+        assert!(group_levels[0].top && !group_levels[0].bottom);
+        let first_levels = levels_for(profile, &chain, first.id);
+        assert!(!first_levels[0].top && !first_levels[0].bottom);
+        assert!(levels_for(profile, &chain, second.id)[0].bottom);
+        assert!(levels_for(profile, &[], second.id).is_empty());
+
+        // Rows of one box merge into a single rectangle; the nested box sits inside it.
+        let bands = vec![
+            RowBand { levels: group_levels, y: 0.0, height: 28.0 },
+            RowBand {
+                levels: levels_for(
+                    profile,
+                    &[
+                        (outer.id, outer.box_color.unwrap(), closed),
+                        (inner_id, inner_color, closed),
+                    ],
+                    first.id,
+                ),
+                y: 28.0,
+                height: 28.0,
+            },
+            RowBand { levels: first_levels, y: 56.0, height: 28.0 },
+        ];
+        let rects = box_rects(&bands, 300.0);
+        let outer_rect = rects.iter().find(|r| r.key.1 == outer.id).unwrap();
+        assert_eq!(outer_rect.x, BOX_OUTSET);
+        assert_eq!(outer_rect.y, 0.0);
+        assert_eq!(outer_rect.height, 84.0, "one rectangle, no per-row seams");
+        let nested = rects.iter().find(|r| r.key.1 == inner_id).unwrap();
+        assert_eq!(nested.x, BOX_OUTSET + BOX_NESTING_STEP);
+        assert!(nested.width < outer_rect.width, "the inner box is visibly inside");
+        assert!(box_rects(&bands, 4.0).is_empty(), "too narrow to draw insets");
+
+        outer.groups[0].expanded = false;
+        assert_eq!(last_rendered_descendant(&outer), outer.groups[0].id);
+        let lone = GroupNode::new("Lone");
+        assert_eq!(last_rendered_descendant(&lone), lone.id);
     }
 
     #[test]
@@ -536,6 +1689,231 @@ mod presentation_tests {
             row_texts(&data(NodeKind::Profile, "Work", "Unprotected", false, false)),
             ("Work".to_owned(), "(Unprotected)".to_owned())
         );
+    }
+
+    /// A row whose arrow sits at `arrow_x`: GTK reserves one slot per level, so the slots
+    /// climb to the row's own triangle in `GUIDE_STEP`-sized steps.
+    fn guide_row(depth: usize, arrow_x: f64, y: f64, ancestors: &[NodeId]) -> GuideRow {
+        let slots = (0..=depth)
+            .map(|level| GuideSlot {
+                x: arrow_x - (depth - level) as f64 * GUIDE_STEP,
+                arrow: level == depth,
+            })
+            .collect();
+        GuideRow {
+            slots,
+            y,
+            height: 24.0,
+            ancestors: ancestors.to_vec(),
+        }
+    }
+
+    const GUIDE_STEP: f64 = 16.0;
+
+    #[test]
+    fn live_rows_carry_one_ancestor_per_nesting_level() {
+        let profile = Uuid::new_v4();
+        let mut production = GroupNode::new("Production");
+        let mut web_tier = GroupNode::new("Web Tier");
+        web_tier.servers.push(crate::model::ServerNode::new("WEB01", "web01.example", 3389));
+        let web_tier_id = web_tier.id;
+        production.groups.push(web_tier);
+        production
+            .servers
+            .push(crate::model::ServerNode::new("SQL01", "sql01.example", 3389));
+        let loose = crate::model::ServerNode::new("Loose", "loose.example", 3389);
+
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let sessions = SessionManager::new(runtime, tx);
+
+        let node = build_group_node(profile, &production, &sessions, &[], 1, 0, 1, &[profile]);
+        let root = node.data().expect("group row");
+        assert_eq!(
+            root.ancestors,
+            vec![profile],
+            "a top-level group hangs off the profile"
+        );
+
+        let children = node.children_model().expect("children");
+        let web = children
+            .item(0)
+            .and_downcast::<TreeNodeObject>()
+            .and_then(|child| child.data())
+            .expect("nested group row");
+        assert_eq!(
+            web.ancestors,
+            vec![profile, production.id],
+            "the second level names both the profile and its parent group"
+        );
+
+        let web_children = children
+            .item(0)
+            .and_downcast::<TreeNodeObject>()
+            .and_then(|child| child.children_model())
+            .expect("nested group children");
+        let web01 = web_children
+            .item(0)
+            .and_downcast::<TreeNodeObject>()
+            .and_then(|child| child.data())
+            .expect("server row");
+        assert_eq!(web01.ancestors, vec![profile, production.id, web_tier_id]);
+
+        let sql = children
+            .item(1)
+            .and_downcast::<TreeNodeObject>()
+            .and_then(|child| child.data())
+            .expect("server under the group");
+        assert_eq!(sql.ancestors, vec![profile, production.id]);
+
+        let root_server = build_server_node(profile, &loose, &sessions, &[], 1, &[profile]);
+        assert_eq!(
+            root_server.data().expect("root server").ancestors,
+            vec![profile],
+            "a server at the profile root still has the profile as its level-0 ancestor"
+        );
+    }
+
+    #[test]
+    fn each_level_draws_one_stroke_per_subtree() {
+        // Profile / Production / Web Tier / WEB01 / SQL01 / Loose.
+        let profile = NodeId::new_v4();
+        let production = NodeId::new_v4();
+        let web_tier = NodeId::new_v4();
+        let rows = [
+            guide_row(0, 8.0, 0.0, &[]),
+            guide_row(1, 24.0, 24.0, &[profile]),
+            guide_row(2, 40.0, 48.0, &[profile, production]),
+            guide_row(3, 56.0, 72.0, &[profile, production, web_tier]),
+            guide_row(2, 40.0, 96.0, &[profile, production]),
+            guide_row(1, 24.0, 120.0, &[profile]),
+        ];
+        let runs = guide_runs(&rows);
+
+        assert_eq!(
+            runs,
+            vec![
+                GuideRun {
+                    level: 0,
+                    x: 8.0,
+                    y: 24.0,
+                    height: 120.0,
+                },
+                GuideRun {
+                    level: 1,
+                    x: 24.0,
+                    y: 48.0,
+                    height: 72.0,
+                },
+                GuideRun {
+                    level: 2,
+                    x: 40.0,
+                    y: 72.0,
+                    height: 24.0,
+                },
+            ],
+            "the profile column spans every child, Production's stops with SQL01, and \
+             Web Tier's single child still gets its parent column"
+        );
+    }
+
+    #[test]
+    fn sibling_subtrees_do_not_share_one_stroke() {
+        let profile = NodeId::new_v4();
+        let first = NodeId::new_v4();
+        let second = NodeId::new_v4();
+        // A / A1 / B / B1
+        let rows = [
+            guide_row(1, 24.0, 0.0, &[profile]),
+            guide_row(2, 40.0, 24.0, &[profile, first]),
+            guide_row(1, 24.0, 48.0, &[profile]),
+            guide_row(2, 40.0, 72.0, &[profile, second]),
+        ];
+        let runs = guide_runs(&rows);
+
+        let level_one: Vec<&GuideRun> = runs.iter().filter(|run| run.level == 1).collect();
+        assert_eq!(level_one.len(), 2, "A1 and B1 belong to different groups");
+        assert_eq!((level_one[0].y, level_one[0].height), (24.0, 24.0));
+        assert_eq!((level_one[1].y, level_one[1].height), (72.0, 24.0));
+        assert!(
+            runs.iter()
+                .any(|run| run.level == 0 && run.x == 8.0 && run.height == 96.0),
+            "level 0 uses the descendants' reserved indent slot"
+        );
+    }
+
+    #[test]
+    fn a_guide_survives_its_parent_scrolling_out_of_view() {
+        let profile = NodeId::new_v4();
+        let group = NodeId::new_v4();
+        // Only the two children are on screen.
+        let rows = [
+            guide_row(2, 40.0, 0.0, &[profile, group]),
+            guide_row(2, 40.0, 24.0, &[profile, group]),
+        ];
+        let runs = guide_runs(&rows);
+
+        assert_eq!(
+            runs.len(),
+            2,
+            "both the group's column and the profile's column survive"
+        );
+        assert!(runs.contains(&GuideRun {
+            level: 1,
+            x: 24.0,
+            y: 0.0,
+            height: 48.0,
+        }));
+        assert!(
+            runs.contains(&GuideRun {
+                level: 0,
+                x: 8.0,
+                y: 0.0,
+                height: 48.0,
+            }),
+            "both columns stay aligned using the reserved indent slots"
+        );
+    }
+
+    #[test]
+    fn guide_columns_prefer_the_parent_arrow_to_an_indent_slot() {
+        let profile = Uuid::new_v4();
+        let group = Uuid::new_v4();
+        let mut child = guide_row(1, 24.0, 0.0, &[profile]);
+        child.slots[0].x = 10.0;
+        let mut grandchild = guide_row(2, 40.0, 24.0, &[profile, group]);
+        grandchild.slots[0].x = 10.0;
+        grandchild.slots[1].x = 26.0;
+        // Encounter the fallback indent before the real profile arrow.
+        let rows = [child, grandchild, guide_row(0, 8.0, 48.0, &[])];
+
+        let runs = guide_runs(&rows);
+        let level0 = runs.iter().find(|run| run.level == 0).expect("level 0");
+        assert_eq!(level0.x, 8.0, "the profile arrow wins over the indent");
+        let level1 = runs.iter().find(|run| run.level == 1).expect("level 1");
+        assert_eq!(level1.x, 24.0, "the group arrow wins over the indent");
+    }
+
+    #[test]
+    fn a_tree_without_nesting_has_no_guides() {
+        let rows = [
+            guide_row(1, 24.0, 0.0, &[]),
+            guide_row(1, 24.0, 24.0, &[]),
+        ];
+        assert!(
+            guide_runs(&rows).is_empty(),
+            "siblings at one depth have no parent column to draw"
+        );
+        assert!(guide_runs(&[]).is_empty());
+
+        // A collapsed profile keeps its own row but no children, so nothing connects.
+        let collapsed = [guide_row(0, 8.0, 0.0, &[])];
+        assert!(guide_runs(&collapsed).is_empty());
     }
 
     #[test]
@@ -556,12 +1934,7 @@ mod presentation_tests {
 
     // Run with RDPBANDIT_GTK_TESTS=1 under a real display. This checks realized rows and
     // uses the same production bind routine for a Live -> disconnected recycled row.
-    #[test]
-    fn display_backed_tree_rows_bind_and_rebind() {
-        if std::env::var_os("RDPBANDIT_GTK_TESTS").is_none() {
-            return;
-        }
-        gtk4::init().expect("GTK display required for opted-in test");
+    pub(crate) fn check_display_backed_tree_rows_bind_and_rebind() {
         let mut profile = OpenProfile::create_new(
             "A <B> & C", crate::crypto::ProtectionMode::Unprotected, None,
         ).unwrap();
@@ -640,6 +2013,19 @@ mod presentation_tests {
         )));
         assert_eq!(status.text(), "");
         assert_eq!(dot.opacity(), 0.0);
+        assert!(dot.is_visible(), "a disconnected Server still keeps the icon column aligned");
+
+        // A recycled row must not keep anything from the row it used to show.
+        bind_row_widgets(&dot, &name, &status, &icon, Some(data(
+            NodeKind::Group, "Lab", "", false, false,
+        )));
+        assert_eq!(dot.opacity(), 0.0);
+        assert!(!dot.is_visible(), "Group rows give the slot back to the layout");
+        bind_row_widgets(&dot, &name, &status, &icon, Some(data(
+            NodeKind::Server, "DC01", "Live", true, false,
+        )));
+        assert!(dot.is_visible(), "a Server row claims the slot again");
+        assert_eq!(dot.opacity(), 1.0);
 
         tree.selection.set_selected(0);
         assert_eq!(tree.selection.selected(), 0);
@@ -665,6 +2051,305 @@ mod presentation_tests {
         children[3].downcast_ref::<gtk4::Button>().unwrap().emit_clicked();
         while gtk4::glib::MainContext::default().iteration(false) {}
         assert!(!about.is_visible());
+        window.close();
+    }
+
+    #[test]
+    fn drop_action_accepts_any_row_in_the_same_profile() {
+        let profile = Uuid::new_v4();
+        let server = Uuid::new_v4();
+        let payload = drag_payload(profile, server, NodeKind::Server);
+
+        let mut group = data(NodeKind::Group, "Prod", "", false, false);
+        group.profile_id = profile;
+        group.node_id = Uuid::new_v4();
+        assert_eq!(drop_action(&payload, &group), Some(server));
+
+        let mut root = data(NodeKind::Profile, "Lab", "", false, false);
+        root.profile_id = profile;
+        root.node_id = profile;
+        assert_eq!(drop_action(&payload, &root), Some(server));
+
+        let mut other_server = data(NodeKind::Server, "Web02", "", false, false);
+        other_server.profile_id = profile;
+        other_server.node_id = Uuid::new_v4();
+        assert_eq!(
+            drop_action(&payload, &other_server),
+            Some(server),
+            "a server row is a slot between items"
+        );
+
+        let mut self_target = data(NodeKind::Group, "Self", "", false, false);
+        self_target.profile_id = profile;
+        self_target.node_id = server;
+        assert_eq!(
+            drop_action(&payload, &self_target),
+            None,
+            "a node cannot be dropped on itself"
+        );
+
+        let mut foreign = data(NodeKind::Group, "Foreign", "", false, false);
+        foreign.profile_id = Uuid::new_v4();
+        foreign.node_id = Uuid::new_v4();
+        assert_eq!(
+            drop_action(&payload, &foreign),
+            None,
+            "a drop from another profile is ignored"
+        );
+        assert_eq!(drop_action("nonsense", &group), None);
+    }
+
+    #[test]
+    fn a_group_drops_into_containers_but_never_between_servers_or_inside_itself() {
+        let profile = Uuid::new_v4();
+        let outer = Uuid::new_v4();
+        let inner = Uuid::new_v4();
+        let payload = drag_payload(profile, outer, NodeKind::Group);
+
+        let mut root = data(NodeKind::Profile, "Lab", "", false, false);
+        root.profile_id = profile;
+        root.node_id = profile;
+        assert_eq!(drop_action(&payload, &root), Some(outer), "the profile is a container");
+
+        let mut sibling = data(NodeKind::Group, "Other", "", false, false);
+        sibling.profile_id = profile;
+        sibling.node_id = Uuid::new_v4();
+        assert_eq!(drop_action(&payload, &sibling), Some(outer), "a group holds groups");
+
+        let mut server_row = data(NodeKind::Server, "Web02", "", false, false);
+        server_row.profile_id = profile;
+        server_row.node_id = Uuid::new_v4();
+        assert_eq!(
+            drop_action(&payload, &server_row),
+            None,
+            "a group has no slot between servers"
+        );
+
+        // A group that already lives inside `outer` cannot be dropped back into it.
+        let mut descendant = data(NodeKind::Group, "Inner", "", false, false);
+        descendant.profile_id = profile;
+        descendant.node_id = inner;
+        descendant.ancestors = vec![profile, outer];
+        assert_eq!(
+            drop_action(&payload, &descendant),
+            None,
+            "a group cannot be dropped inside its own subtree"
+        );
+
+        // A new target row reuses its own ancestors, so the check must not reject a
+        // legitimate sibling just because it has ancestors of its own.
+        let mut nested_sibling = data(NodeKind::Group, "Elsewhere", "", false, false);
+        nested_sibling.profile_id = profile;
+        nested_sibling.node_id = Uuid::new_v4();
+        nested_sibling.ancestors = vec![profile, Uuid::new_v4()];
+        assert_eq!(drop_action(&payload, &nested_sibling), Some(outer));
+    }
+
+    pub(crate) fn check_guide_columns_sit_under_the_expand_arrows() {
+        let mut profile =
+            OpenProfile::create_new("Lab", crate::crypto::ProtectionMode::Unprotected, None)
+                .unwrap();
+        let mut group = GroupNode::new("Prod");
+        group
+            .servers
+            .push(crate::model::ServerNode::new("Web01", "10.0.0.10", 3389));
+        group
+            .servers
+            .push(crate::model::ServerNode::new("Web02", "10.0.0.11", 3389));
+        profile.payload.groups.push(group);
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let sessions = SessionManager::new(runtime, tx);
+        let tree = ServerTreeView::new();
+        let window = gtk4::Window::new();
+        window.set_default_size(280, 320);
+        window.set_child(Some(tree.widget()));
+        tree.refresh(&[profile.clone()], &sessions, None);
+        window.present();
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let guides = tree.painted_guides();
+        assert_eq!(guides.len(), 2, "one column each for the profile and group");
+        let rows = tree.rows.borrow();
+        for (depth, name) in [(0, "Lab"), (1, "Prod")] {
+            let expander = rows
+                .values()
+                .find(|(_, _, data)| data.depth == depth)
+                .and_then(|(expander, _, _)| expander.upgrade())
+                .unwrap_or_else(|| panic!("missing row for {name}"));
+            let arrow = crate::ui::gtk_suite_support::find_widget_where(
+                expander.upcast_ref(),
+                &mut |widget| widget.css_name() == "expander",
+            )
+            .unwrap_or_else(|| panic!("missing arrow for {name}"));
+            let bounds = arrow.compute_bounds(&tree.scrolled).expect("arrow bounds");
+            let arrow_x = f64::from(bounds.x() + bounds.width() / 2.0);
+            let (_, guide_x, _, _) = guides
+                .iter()
+                .find(|(level, _, _, _)| *level == depth)
+                .unwrap_or_else(|| panic!("missing guide for {name}"));
+            assert_eq!(*guide_x, arrow_x, "dots must align with {name}'s arrow");
+        }
+    }
+
+    pub(crate) fn check_colored_group_boxes_paint_every_row_they_cover() {
+        let mut profile = OpenProfile::create_new(
+            "Lab",
+            crate::crypto::ProtectionMode::Unprotected,
+            None,
+        )
+        .unwrap();
+        let mut group = GroupNode::new("Prod");
+        group.box_color = Some(BoxColor::new(0x35, 0x84, 0xe4));
+        group.servers.push(crate::model::ServerNode::new("Web01", "10.0.0.10", 3389));
+        group.servers.push(crate::model::ServerNode::new("Web02", "10.0.0.11", 3389));
+        profile.payload.groups.push(group);
+        profile.payload.servers.push(crate::model::ServerNode::new(
+            "Straight", "10.0.0.12", 3389,
+        ));
+        let runtime = std::sync::Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let sessions = SessionManager::new(runtime, tx);
+        let tree = ServerTreeView::new();
+        let window = gtk4::Window::new();
+        window.set_default_size(280, 320);
+        window.set_child(Some(tree.widget()));
+        tree.refresh(&[profile.clone()], &sessions, None);
+        window.present();
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let boxes = tree.row_boxes();
+        let levels_of = |label: &str| {
+            boxes
+                .iter()
+                .find(|(name, _)| name == label)
+                .map(|(_, levels)| levels.clone())
+                .unwrap_or_else(|| panic!("{label} row missing from {boxes:?}"))
+        };
+
+        let group_levels = levels_of("Prod");
+        assert_eq!(group_levels.len(), 1, "the group carries its own box");
+        assert!(group_levels[0].top, "the box opens on the group row");
+        assert!(
+            !group_levels[0].bottom,
+            "the box does not close on its own row while it has contents"
+        );
+
+        let first = levels_of("Web01");
+        assert_eq!(first.len(), 1, "contents stay inside the box");
+        assert!(!first[0].top && !first[0].bottom);
+
+        let last = levels_of("Web02");
+        assert!(last[0].bottom, "the box closes on its last row");
+        assert!(levels_of("Straight").is_empty(), "a server outside the group carries no box");
+
+        // One rectangle for the whole group, drawn behind every row it covers.
+        let group_id = profile.payload.groups[0].id;
+        let rects = tree.painted_box_rects(280.0);
+        let (_, x, y, width, height) = *rects
+            .iter()
+            .find(|(id, ..)| *id == group_id)
+            .expect("the group box is painted");
+        assert_eq!(x, BOX_OUTSET);
+        assert!(height > 60.0, "the box spans the group and its two servers: {height}");
+        assert!(width > 200.0 && y >= 0.0);
+
+        // Collapsing the group has to shrink its box, or rows below look like they are inside it.
+        let group_row = find_label(tree.widget(), "Prod")
+            .expect("Prod row")
+            .ancestor(gtk4::TreeExpander::static_type())
+            .and_downcast::<gtk4::TreeExpander>()
+            .and_then(|expander| expander.list_row())
+            .expect("Prod list row");
+        group_row.set_expanded(false);
+        for _ in 0..20 {
+            while gtk4::glib::MainContext::default().iteration(false) {}
+        }
+        let collapsed = tree.painted_box_rects(280.0);
+        let (_, _, _, _, collapsed_height) = *collapsed
+            .iter()
+            .find(|(id, ..)| *id == group_id)
+            .expect("the group box is still painted when collapsed");
+        assert!(
+            collapsed_height < height / 2.0,
+            "the box shrinks to the group row: {collapsed_height} vs {height}"
+        );
+    }
+
+    pub(crate) fn check_rows_carry_drag_and_drop_controllers() {
+        let mut profile = OpenProfile::create_new(
+            "Lab",
+            crate::crypto::ProtectionMode::Unprotected,
+            None,
+        )
+        .unwrap();
+        let group = crate::model::GroupNode::new("Prod");
+        profile.payload.groups.push(group);
+        profile.payload.servers.push(crate::model::ServerNode::new(
+            "Web01", "10.0.0.10", 3389,
+        ));
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let sessions = SessionManager::new(runtime, tx);
+        let tree = ServerTreeView::new();
+        tree.set_callbacks(TreeCallbacks {
+            on_select: Box::new(|_| {}),
+            on_activate_server: Box::new(|_| {}),
+            on_context_action: Box::new(|_, _| {}),
+            on_move_node: Box::new(|_, _, _| {}),
+        });
+        let window = gtk4::Window::new();
+        window.set_default_size(280, 320);
+        window.set_child(Some(tree.widget()));
+        tree.refresh(&[profile], &sessions, None);
+        window.present();
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let mut seen = Vec::new();
+        collect_row_labels(tree.widget(), &mut seen);
+        let seen: Vec<String> = seen.into_iter().map(|(text, _, _)| text).collect();
+        let controllers_of = |text: &str| {
+            let label = find_label(tree.widget(), text)
+                .unwrap_or_else(|| panic!("{text} row missing; saw {seen:?}"));
+            let expander = label
+                .ancestor(gtk4::TreeExpander::static_type())
+                .and_downcast::<gtk4::TreeExpander>()
+                .expect("row expander");
+            let controllers = expander.observe_controllers();
+            let mut drag_sources = 0;
+            let mut drop_targets = 0;
+            for i in 0..controllers.n_items() {
+                let Some(obj) = controllers.item(i) else {
+                    continue;
+                };
+                if obj.is::<gtk4::DragSource>() {
+                    drag_sources += 1;
+                }
+                if obj.is::<gtk4::DropTarget>() {
+                    drop_targets += 1;
+                }
+            }
+            (drag_sources, drop_targets)
+        };
+
+        assert_eq!(controllers_of("Lab *"), (1, 1), "profile row");
+        assert_eq!(controllers_of("Prod"), (1, 1), "group row");
+        assert_eq!(controllers_of("Web01"), (1, 1), "server row");
         window.close();
     }
 
@@ -734,20 +2419,41 @@ fn context_menu_sections(data: &TreeNodeData) -> Vec<Vec<(&'static str, TreeCont
             ],
             vec![("Properties...", TreeContextAction::Properties)],
         ],
-        NodeKind::Group => vec![
-            vec![
-                ("Add Subgroup...", TreeContextAction::AddGroup),
-                ("Add Server...", TreeContextAction::AddServer),
-            ],
-            vec![
-                ("Connect All", TreeContextAction::ConnectAll),
-                ("Disconnect All", TreeContextAction::DisconnectAll),
-            ],
-            vec![
+        NodeKind::Group => {
+            // A group already at either end of its siblings has nowhere to go, so the
+            // entry is left out rather than sitting there doing nothing.
+            let (index, count) = data.group_position.unwrap_or((0, 1));
+            let mut sections = vec![
+                vec![
+                    ("Add Subgroup...", TreeContextAction::AddGroup),
+                    ("Add Server...", TreeContextAction::AddServer),
+                ],
+                vec![
+                    ("Connect All", TreeContextAction::ConnectAll),
+                    ("Disconnect All", TreeContextAction::DisconnectAll),
+                ],
+            ];
+            let mut order = Vec::new();
+            if index > 0 {
+                order.push(("Move Up", TreeContextAction::MoveGroupUp));
+            }
+            if index + 1 < count {
+                order.push(("Move Down", TreeContextAction::MoveGroupDown));
+            }
+            if !order.is_empty() {
+                sections.push(order);
+            }
+            sections.push(vec![(
+                "Colored Group Box...",
+                TreeContextAction::SetBoxColor,
+            )]);
+            sections.push(vec![
+                ("Move to...", TreeContextAction::MoveNode),
                 ("Delete Group", TreeContextAction::DeleteNode),
                 ("Properties...", TreeContextAction::Properties),
-            ],
-        ],
+            ]);
+            sections
+        }
         NodeKind::Server => vec![
             if data.connected {
                 vec![
@@ -761,6 +2467,10 @@ fn context_menu_sections(data: &TreeNodeData) -> Vec<Vec<(&'static str, TreeCont
                     ("Reconnect", TreeContextAction::Reconnect),
                 ]
             },
+            vec![
+                ("Clone", TreeContextAction::CloneNode),
+                ("Move to...", TreeContextAction::MoveNode),
+            ],
             vec![
                 ("Delete Server", TreeContextAction::DeleteNode),
                 ("Properties...", TreeContextAction::Properties),

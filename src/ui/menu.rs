@@ -33,9 +33,13 @@ fn build_menu_model() -> gio::Menu {
     edit_menu.append_section(None, &edit_add_section);
 
     let edit_props_section = gio::Menu::new();
-    edit_props_section.append(Some("_Properties / Settings..."), Some("win.properties"));
+    edit_props_section.append(Some("_Properties"), Some("win.properties"));
     edit_props_section.append(Some("_Delete Selected"), Some("win.delete-node"));
     edit_menu.append_section(None, &edit_props_section);
+
+    let edit_settings_section = gio::Menu::new();
+    edit_settings_section.append(Some("_Settings..."), Some("win.app-settings"));
+    edit_menu.append_section(None, &edit_settings_section);
     root.append_submenu(Some("_Edit"), &edit_menu);
 
     // View menu
@@ -105,6 +109,37 @@ mod tests {
             }
         }
         assert!(actions.iter().any(|a| a == "win.toggle-dark"), "View menu: {actions:?}");
+    }
+
+    /// Settings lives under Edit and the per-node page keeps the shorter name.
+    ///
+    /// Two different things used to share one label, so the menu is checked by action and
+    /// not just by wording: "Properties / Settings..." must be gone.
+    #[test]
+    fn edit_menu_separates_properties_from_app_settings() {
+        let model = build_menu_model();
+        let edit = model.item_link(1, gio::MENU_LINK_SUBMENU).expect("Edit submenu");
+        let mut entries = Vec::new();
+        for i in 0..edit.n_items() {
+            let own = edit
+                .item_attribute_value(i, gio::MENU_ATTRIBUTE_ACTION, None)
+                .and_then(|value| value.get::<String>());
+            if let Some(action) = own {
+                entries.push(action);
+            }
+            if let Some(section) = edit.item_link(i, gio::MENU_LINK_SECTION) {
+                for j in 0..section.n_items() {
+                    if let Some(action) = section
+                        .item_attribute_value(j, gio::MENU_ATTRIBUTE_ACTION, None)
+                        .and_then(|value| value.get::<String>())
+                    {
+                        entries.push(action);
+                    }
+                }
+            }
+        }
+        assert!(entries.iter().any(|a| a == "win.properties"), "Edit menu: {entries:?}");
+        assert!(entries.iter().any(|a| a == "win.app-settings"), "Edit menu: {entries:?}");
     }
 }
 

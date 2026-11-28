@@ -27,7 +27,7 @@ Organize servers into groups, keep several RDP sessions open at once, and switch
 - **Persistent multi-session switching** — switching servers in the tree does not tear down existing sessions.
 - **Settings inheritance** — every setting can be set at profile, group, or server level, with a per-tab "inherit from parent" toggle.
 - **Display handling** — match-the-pane sizing with dynamic resize, standard resolution presets, or an arbitrary custom resolution.
-- **Experience presets** — LAN / Broadband / Low-speed presets over colour depth, performance flags, and RemoteFX / EGFX codec preference.
+- **Experience presets** — LAN / Broadband / Low-speed presets over color depth, performance flags, and RemoteFX / EGFX codec preference.
 - **Portable profiles** — a single self-contained `.rdpprof` file holds the tree, settings, credentials, and certificate trust decisions. No OS keyring, so profiles move between machines freely.
 - **Envelope encryption** — a random 256-bit credential key encrypts each password individually with AES-256-GCM; a master password (Argon2id) wraps that key. Optional local key file or in-memory session cache to avoid repeated prompts. Unprotected mode still encrypts passwords, and the UI says plainly that it is obfuscation rather than protection.
 - **Certificate trust prompts** — self-signed and untrusted server certificates are inspected before credentials are sent, with trust-for-this-session, trust-forever, or reject.
