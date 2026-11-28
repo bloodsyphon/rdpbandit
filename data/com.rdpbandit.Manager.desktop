@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RDP Bandit
+Comment=Native RDP session manager for Linux
+Exec=rdpbandit
+Icon=com.rdpbandit.Manager
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=com.rdpbandit.Manager

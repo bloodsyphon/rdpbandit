@@ -1,0 +1,59 @@
+[package]
+name = "rdpbandit"
+version = "0.1.0"
+edition = "2024"
+description = "Native RDP session manager for Linux, built with Rust, IronRDP, and GTK4"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# UI (GTK4)
+gtk4 = { version = "0.11", features = ["v4_14"] }
+
+# Async runtime & channels
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+async-channel = "2"
+
+# RDP Engine (IronRDP)
+ironrdp = { version = "0.17", features = [
+    "connector",
+    "session",
+    "displaycontrol",
+    "cliprdr",
+    "rdpsnd",
+    "rdpdr",
+    "dvc",
+    "graphics",
+    "input",
+    "pdu",
+    "svc",
+] }
+ironrdp-tokio = "0.10"
+ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+cpal = "0.15"
+
+# TLS & Certificate inspection
+tokio-rustls = "0.26"
+rustls = { version = "0.23", features = ["ring"] }
+rustls-native-certs = "0.8"
+x509-cert = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+
+# Crypto, serialization & portable storage
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Diagnostics & errors
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
