@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,14 +13,17 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 
 use crate::branding;
-use crate::crypto::file_format::{open_profile_with_password, try_open_profile};
-use crate::crypto::{OpenOutcome, OpenProfile};
+use crate::crypto::file_format::{
+    open_profile_with_password_deferred_local_key, read_profile_header, try_open_profile_with_cache,
+};
+use crate::crypto::{CredentialError, OpenOutcome, OpenProfile, SessionUnlockCache};
 use crate::model::{
     EffectiveSettings, GroupNode, MoveOutcome, NodeId, NodeKind, NodeSettings, ServerIdentity,
-    ServerNode, resolve_effective_settings,
+    ServerNode, TrustedCert, resolve_effective_settings,
 };
 use crate::rdp::client::SessionLaunchParams;
-use crate::rdp::{SessionCommand, SessionEvent, SessionManager, SessionStatus};
+use crate::rdp::session_manager::ClipboardOfferSource;
+use crate::rdp::{CertDecision, SessionCommand, SessionEvent, SessionManager, SessionStatus};
 
 use super::appearance;
 use super::connection_preparation::{self, PreparationError};
@@ -48,6 +51,100 @@ thread_local! {
     /// profiles must not produce a pile of modal password dialogs at once.
     static RESTORE_QUEUE: RefCell<VecDeque<PathBuf>> = const { RefCell::new(VecDeque::new()) };
     static PROFILE_CLOSE_PENDING: RefCell<profile_lifecycle::CloseGuard> = RefCell::new(profile_lifecycle::CloseGuard::default());
+    /// App-lifetime session-cache unlocks, deliberately separate from the open Profiles.
+    static SESSION_UNLOCK_CACHE: RefCell<SessionUnlockCache> = RefCell::new(SessionUnlockCache::new());
+    /// Open certificate prompts, keyed by Server so a cancelled attempt can dismiss its own
+    /// dialog and a stale attempt cannot answer a newer generation's prompt.
+    static CERT_PROMPTS: RefCell<HashMap<NodeId, CertPromptEntry>> = RefCell::new(HashMap::new());
+}
+
+struct CertPromptEntry {
+    session_id: u64,
+    /// Set before a programmatic close (supersede, profile close, shutdown) so closing the
+    /// dialog does not feed a second cancellation back into the manager.
+    programmatic: Rc<Cell<bool>>,
+    window: gtk4::Window,
+}
+
+fn register_cert_prompt(
+    server_id: NodeId,
+    session_id: u64,
+    programmatic: Rc<Cell<bool>>,
+    window: &gtk4::Window,
+) {
+    let previous = CERT_PROMPTS.with(|prompts| {
+        prompts.borrow_mut().insert(
+            server_id,
+            CertPromptEntry {
+                session_id,
+                programmatic,
+                window: window.clone(),
+            },
+        )
+    });
+    if let Some(previous) = previous {
+        previous.programmatic.set(true);
+        previous.window.close();
+    }
+
+    let registered = window.clone();
+    window.connect_close_request(move |_| {
+        CERT_PROMPTS.with(|prompts| {
+            let mut prompts = prompts.borrow_mut();
+            let is_registered = prompts
+                .get(&server_id)
+                .is_some_and(|entry| entry.window == registered);
+            if is_registered {
+                prompts.remove(&server_id);
+            }
+        });
+        glib::Propagation::Proceed
+    });
+}
+
+fn dismiss_cert_prompt(server_id: NodeId) {
+    let entry = CERT_PROMPTS.with(|prompts| prompts.borrow_mut().remove(&server_id));
+    if let Some(entry) = entry {
+        entry.programmatic.set(true);
+        entry.window.close();
+    }
+}
+
+/// Dismiss a prompt only when it belongs to `session_id`, so a newer attempt is untouched.
+fn dismiss_cert_prompt_for(server_id: NodeId, session_id: u64) {
+    let entry = CERT_PROMPTS.with(|prompts| {
+        let mut prompts = prompts.borrow_mut();
+        let matches = prompts
+            .get(&server_id)
+            .is_some_and(|entry| entry.session_id == session_id);
+        if matches { prompts.remove(&server_id) } else { None }
+    });
+    if let Some(entry) = entry {
+        entry.programmatic.set(true);
+        entry.window.close();
+    }
+}
+
+fn dismiss_all_cert_prompts() {
+    let entries: Vec<CertPromptEntry> =
+        CERT_PROMPTS.with(|prompts| prompts.borrow_mut().drain().map(|(_, entry)| entry).collect());
+    for entry in entries {
+        entry.programmatic.set(true);
+        entry.window.close();
+    }
+}
+
+fn try_open_with_session_cache(path: &std::path::Path) -> anyhow::Result<OpenOutcome> {
+    SESSION_UNLOCK_CACHE
+        .with(|cache| try_open_profile_with_cache(path, &mut cache.borrow_mut()))
+}
+
+fn clear_session_unlock_cache() {
+    SESSION_UNLOCK_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn invalidate_session_unlock(profile_id: Uuid) {
+    SESSION_UNLOCK_CACHE.with(|cache| cache.borrow_mut().invalidate_profile(profile_id));
 }
 
 /// Build and run the GTK4 application main loop.
@@ -115,10 +212,7 @@ pub fn build_and_run(
             session_mgr,
             selected: None,
             active_server_id: None,
-            last_remote_clipboard: String::new(),
-            last_remote_clipboard_files: Vec::new(),
-            last_sent_local_clipboard: String::new(),
-            last_sent_local_files: Vec::new(),
+            clipboard_reads: Default::default(),
             tree_view: tree_view.clone(),
             canvas: canvas.clone(),
         }));
@@ -139,6 +233,8 @@ pub fn build_and_run(
         window.connect_close_request(move |win| {
             if allow_close_cb.get() {
                 state_close.borrow_mut().session_mgr.disconnect_all();
+                clear_session_unlock_cache();
+                dismiss_all_cert_prompts();
                 return glib::Propagation::Proceed;
             }
             if close_pending.replace(true) {
@@ -154,6 +250,8 @@ pub fn build_and_run(
             if dirty_names.is_empty() {
                 close_pending.set(false);
                 state_close.borrow_mut().session_mgr.disconnect_all();
+                clear_session_unlock_cache();
+                dismiss_all_cert_prompts();
                 return glib::Propagation::Proceed;
             }
 
@@ -676,7 +774,29 @@ fn register_window_actions(window: &gtk4::ApplicationWindow, state: &SharedState
     }
 }
 
-fn sync_local_clipboard(cb: &gdk::Clipboard, state: &SharedState, force_resend: bool) {
+fn sync_local_clipboard(
+    cb: &gdk::Clipboard,
+    state: &SharedState,
+    source: ClipboardOfferSource,
+) {
+    if source == ClipboardOfferSource::RemoteWrite {
+        return;
+    }
+    let (ticket, generation) = {
+        let mut s = state.borrow_mut();
+        let generation = match source {
+            ClipboardOfferSource::LocalCopy => Some(s.clipboard_reads.begin_change()),
+            ClipboardOfferSource::Revalidate => Some(s.clipboard_reads.begin_recheck()),
+            ClipboardOfferSource::RemoteWrite => None,
+        };
+        let active = s.active_server_id;
+        let ticket = s.session_mgr.begin_local_clipboard_read(active);
+        (ticket, generation)
+    };
+    let (Some(ticket), Some(generation)) = (ticket, generation) else {
+        return;
+    };
+
     let formats = cb.formats();
     if formats.contains_type(gdk::FileList::static_type())
         || formats.contain_mime_type("text/uri-list")
@@ -708,14 +828,13 @@ fn sync_local_clipboard(cb: &gdk::Clipboard, state: &SharedState, force_resend: 
                     return;
                 }
                 let mut s = st_cb.borrow_mut();
-                if paths == s.last_remote_clipboard_files
-                    || (!force_resend && paths == s.last_sent_local_files)
-                {
+                if !s.clipboard_reads.is_current(generation) {
                     return;
                 }
-                s.last_sent_local_files = paths.clone();
-                s.last_sent_local_clipboard.clear();
-                s.session_mgr.broadcast_clipboard_files(&paths);
+                let active = s.active_server_id;
+                let _ = s
+                    .session_mgr
+                    .offer_local_clipboard_files(active, ticket, source, &paths);
             },
         );
     } else {
@@ -724,14 +843,13 @@ fn sync_local_clipboard(cb: &gdk::Clipboard, state: &SharedState, force_resend: 
             if let Ok(Some(gstr)) = res {
                 let text = gstr.to_string();
                 let mut s = st_cb.borrow_mut();
-                if text == s.last_remote_clipboard
-                    || (!force_resend && text == s.last_sent_local_clipboard)
-                {
+                if !s.clipboard_reads.is_current(generation) {
                     return;
                 }
-                s.last_sent_local_clipboard = text.clone();
-                s.last_sent_local_files.clear();
-                s.session_mgr.broadcast_clipboard(&text);
+                let active = s.active_server_id;
+                let _ = s
+                    .session_mgr
+                    .offer_local_clipboard_text(active, ticket, source, &text);
             }
         });
     }
@@ -745,14 +863,19 @@ fn wire_clipboard_sync(window: &gtk4::ApplicationWindow, state: &SharedState) {
 
     let st_changed = Rc::clone(state);
     clipboard.connect_changed(move |cb| {
-        sync_local_clipboard(cb, &st_changed, !cb.is_local());
+        let source = if cb.is_local() {
+            ClipboardOfferSource::RemoteWrite
+        } else {
+            ClipboardOfferSource::LocalCopy
+        };
+        sync_local_clipboard(cb, &st_changed, source);
     });
 
     let st_active = Rc::clone(state);
     let cb_active = clipboard;
     window.connect_is_active_notify(move |win| {
         if win.is_active() {
-            sync_local_clipboard(&cb_active, &st_active, false);
+            sync_local_clipboard(&cb_active, &st_active, ClipboardOfferSource::Revalidate);
         }
     });
 }
@@ -776,6 +899,7 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                             None
                         } else {
                             let is_active = s.active_server_id == Some(server_id);
+                            let effective_status = s.session_mgr.status(server_id);
                             let (dn, h, pt) = connection_preparation::resolve_server(&s.profiles, server_id)
                                 .map(|(_, srv, eff)| (
                                     srv.server.tree_label().to_owned(),
@@ -787,12 +911,15 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                                 });
                             let frame = s.session_mgr.latest_frame(server_id);
                             let ptr = s.session_mgr.pointer_shape(server_id);
-                            Some((is_active, dn, h, frame, pt, ptr))
+                            Some((is_active, dn, h, effective_status, frame, pt, ptr))
                         }
                     };
-                    let Some((is_active, display_name, host, frame, pt, pointer)) = update else {
+                    let Some((is_active, display_name, host, effective_status, frame, pt, pointer)) = update else {
                         continue;
                     };
+                    if matches!(status, SessionStatus::Disconnected | SessionStatus::Error(_)) {
+                        dismiss_cert_prompt_for(server_id, session_id);
+                    }
                     refresh_tree(&state);
                     if is_active {
                         {
@@ -801,29 +928,27 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                                 server_id,
                                 &display_name,
                                 &host,
-                                &status,
+                                &effective_status,
                                 frame,
                                 pt,
                                 pointer,
                             );
-                            update_status_bar(&s, Some((&display_name, &status)));
+                            update_status_bar(&s, Some((&display_name, &effective_status)));
                         }
-                        if matches!(status, SessionStatus::Connected { .. })
-                            && let Some(display) = gdk::Display::default()
-                        {
-                            sync_local_clipboard(&display.clipboard(), &state, true);
-                        }
+                        // Selection changes never re-offer the clipboard to a newly
+                        // selected Server; sharing resumes on the next local copy.
                     }
                 }
-                SessionEvent::Frame {
+                SessionEvent::FrameReady {
                     server_id,
                     session_id,
-                    frame,
                 } => {
-                    let is_active = {
+                    let (frame, is_active) = {
                         let mut s = state.borrow_mut();
-                        s.session_mgr.on_frame(server_id, session_id, Arc::clone(&frame))
-                            && s.active_server_id == Some(server_id)
+                        let Some(frame) = s.session_mgr.take_frame(server_id, session_id) else {
+                            continue;
+                        };
+                        (frame, s.active_server_id == Some(server_id))
                     };
                     if is_active {
                         state.borrow().canvas.update_frame(&frame);
@@ -843,49 +968,73 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                         state.borrow().canvas.apply_pointer_shape(shape);
                     }
                 }
-                SessionEvent::CertPrompt { cert, responder } => {
+                SessionEvent::CertPrompt {
+                    server_id,
+                    session_id,
+                    cert,
+                    responder,
+                } => {
+                    // A prompt for a superseded/cancelled attempt must not be shown. Rejecting
+                    // releases any worker still waiting on this responder.
+                    let live = {
+                        let s = state.borrow();
+                        s.session_mgr.is_attempt_pending(server_id, session_id)
+                    };
+                    if !live {
+                        let _ = responder.send(CertDecision::Reject);
+                        continue;
+                    }
                     let win = state.borrow().window.clone();
-                    show_cert_prompt_dialog(&win, &cert, responder);
-                }
-                SessionEvent::PersistTrustedCert { profile_id, cert } => {
-                    let path_to_save = {
-                        let mut s = state.borrow_mut();
-                        if let Some(profile) = s.find_profile_mut(profile_id) {
-                            profile.payload.trust_certificate(
-                                cert.host,
-                                cert.port,
-                                cert.sha256_fingerprint,
-                                cert.subject,
-                            );
-                            profile.dirty = true;
-                            profile.path.clone()
-                        } else {
-                            None
+                    dismiss_cert_prompt(server_id);
+                    let programmatic = Rc::new(Cell::new(false));
+                    let programmatic_in_cancel = Rc::clone(&programmatic);
+                    let st_prompt = Rc::clone(&state);
+                    let on_cancel = move || {
+                        if !programmatic_in_cancel.get() {
+                            let _ = cancel_pending_attempt(&st_prompt, server_id);
                         }
                     };
-                    if path_to_save.is_some() {
-                        save_profile_flow(&state, profile_id, false, |_| {});
-                    } else {
-                        refresh_tree(&state);
+                    let dialog = show_cert_prompt_dialog(&win, &cert, responder, on_cancel);
+                    register_cert_prompt(server_id, session_id, programmatic, &dialog);
+                }
+                SessionEvent::PersistTrustedCert {
+                    profile_id,
+                    server_id,
+                    session_id,
+                    cert,
+                } => {
+                    // Generation gate: a cancelled or superseded attempt must not alter the
+                    // Profile even if this event was already queued when it was cancelled.
+                    let live = {
+                        let s = state.borrow();
+                        s.session_mgr.is_current_session(server_id, session_id)
+                            && !s.session_mgr.is_cancelled(server_id)
+                    };
+                    if !live {
+                        continue;
                     }
+                    handle_trusted_certificate(&state, profile_id, cert);
                 }
                 SessionEvent::RemoteClipboardText {
                     server_id,
                     session_id,
                     text,
                 } => {
-                    let is_active = {
-                        let s = state.borrow();
-                        s.session_mgr.is_current_session(server_id, session_id)
-                            && s.active_server_id == Some(server_id)
-                    };
-                    if is_active {
-                        {
-                            let mut s = state.borrow_mut();
-                            s.last_remote_clipboard = text.clone();
-                            s.last_sent_local_clipboard = text.clone();
-                            s.last_remote_clipboard_files.clear();
+                    let accepted = {
+                        let mut s = state.borrow_mut();
+                        let active = s.active_server_id;
+                        let accepted = s.session_mgr.accept_remote_clipboard_text(
+                            active,
+                            server_id,
+                            session_id,
+                            &text,
+                        );
+                        if accepted {
+                            s.clipboard_reads.invalidate_pending();
                         }
+                        accepted
+                    };
+                    if accepted {
                         if let Some(display) = gdk::Display::default() {
                             display.clipboard().set_text(&text);
                         }
@@ -896,19 +1045,22 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                     session_id,
                     paths,
                 } => {
-                    let is_active = {
-                        let s = state.borrow();
-                        s.session_mgr.is_current_session(server_id, session_id)
-                            && s.active_server_id == Some(server_id)
+                    let accepted = {
+                        let mut s = state.borrow_mut();
+                        let active = s.active_server_id;
+                        let accepted = s.session_mgr.accept_remote_clipboard_files(
+                            active,
+                            server_id,
+                            session_id,
+                            &paths,
+                        );
+                        if accepted {
+                            s.clipboard_reads.invalidate_pending();
+                        }
+                        accepted
                     };
-                    if is_active && !paths.is_empty() {
-                        let status_label = {
-                            let mut s = state.borrow_mut();
-                            s.last_remote_clipboard_files = paths.clone();
-                            s.last_sent_local_files = paths.clone();
-                            s.last_remote_clipboard.clear();
-                            s.status_label.clone()
-                        };
+                    if accepted {
+                        let status_label = state.borrow().status_label.clone();
                         if let Some(display) = gdk::Display::default() {
                             let gio_files: Vec<gio::File> =
                                 paths.iter().map(gio::File::for_path).collect();
@@ -936,6 +1088,21 @@ fn spawn_session_event_loop(state: SharedState, rx: async_channel::Receiver<Sess
                             "Copied {} item(s) from remote — ready to paste",
                             paths.len()
                         ));
+                    }
+                }
+                SessionEvent::ResizeUnavailable {
+                    server_id,
+                    session_id,
+                } => {
+                    let is_active = {
+                        let s = state.borrow();
+                        s.session_mgr.is_current_session(server_id, session_id)
+                            && s.active_server_id == Some(server_id)
+                    };
+                    if is_active {
+                        state.borrow().status_label.set_text(
+                            "Display Control resize is unavailable — the remote desktop is scaled locally and the session stays connected.",
+                        );
                     }
                 }
             }
@@ -969,6 +1136,9 @@ fn sync_selection_actions(state: &SharedState) {
 }
 
 fn sync_canvas_to_server(state: &SharedState, server_id: NodeId) {
+    // Canvas synchronization follows every foreground Server change. Recording it here
+    // revokes the previous connection's offer; repeated calls for the same Server are no-ops.
+    state.borrow_mut().session_mgr.set_clipboard_active(Some(server_id));
     let snapshot = {
         let s = state.borrow();
         let canvas = s.canvas.clone();
@@ -993,6 +1163,7 @@ fn sync_canvas_to_server(state: &SharedState, server_id: NodeId) {
             }
             None => {
                 drop(s);
+                state.borrow_mut().session_mgr.set_clipboard_active(None);
                 canvas.show_empty(None);
                 return;
             }
@@ -1037,6 +1208,9 @@ fn reconnect_server(state: &SharedState, server_id: NodeId) {
 }
 
 fn start_connection(state: &SharedState, server_id: NodeId, force_restart: bool) {
+    // A requested foreground connection immediately owns clipboard sharing, even while
+    // credentials are prompted; the previous Server's offer must not linger.
+    state.borrow_mut().session_mgr.set_clipboard_active(Some(server_id));
     enum ConnectPlan {
         Ready(SessionLaunchParams),
         NeedsCredentials {
@@ -1062,9 +1236,12 @@ fn start_connection(state: &SharedState, server_id: NodeId, force_restart: bool)
             Err(PreparationError::NeedsCredentials { profile_id, server_label, host, initial_domain }) => ConnectPlan::NeedsCredentials {
                 win: s.window.clone(), profile_id, server_label, host, initial_domain,
             },
-            Err(PreparationError::EmptyHost) => ConnectPlan::Invalid(
-                "Server IP address / FQDN is empty. Edit Server Settings first.".to_owned(),
-            ),
+            Err(error @ PreparationError::EmptyHost) => {
+                ConnectPlan::Invalid(error.user_message())
+            }
+            Err(error @ PreparationError::UnreadableCredential { .. }) => {
+                ConnectPlan::Invalid(error.user_message())
+            }
             Err(PreparationError::MissingServer) => return,
         }
     };
@@ -1095,7 +1272,14 @@ fn start_connection(state: &SharedState, server_id: NodeId, force_restart: bool)
                             drop(s);
                             launch_session(&st, server_id, params, force_restart);
                         }
-                        Err(_) => { /* Removed Servers and invalid data are a safe no-op after prompting. */ }
+                        Err(PreparationError::MissingServer) => {
+                            /* A removed Server is a safe no-op after prompting. */
+                        }
+                        Err(error) => {
+                            drop(s);
+                            let win = st.borrow().window.clone();
+                            show_error_dialog(&win, "Cannot Connect", &error.user_message());
+                        }
                     }
                 }
             });
@@ -1113,21 +1297,45 @@ fn launch_session(
     params: SessionLaunchParams,
     force_restart: bool,
 ) {
-    {
+    let launched = {
         let mut s = state.borrow_mut();
         s.active_server_id = Some(server_id);
         if force_restart {
-            s.session_mgr.reconnect(params);
+            s.session_mgr.reconnect(params)
         } else {
-            s.session_mgr.connect(params);
+            s.session_mgr.connect(params)
         }
+    };
+    if launched {
+        // The superseded generation must not leave its prompt behind. A no-op connect keeps
+        // the existing prompt and attempt untouched.
+        dismiss_cert_prompt(server_id);
     }
     refresh_tree(state);
     sync_canvas_to_server(state, server_id);
 }
 
 fn disconnect_server(state: &SharedState, server_id: NodeId) {
-    state.borrow_mut().session_mgr.disconnect(server_id);
+    if let Some(session_id) = cancel_pending_attempt(state, server_id) {
+        dismiss_cert_prompt_for(server_id, session_id);
+    }
+}
+
+/// Cancel a pending attempt and repaint immediately from the manager's Disconnected state.
+///
+/// Returns the cancelled generation, or `None` when the Server had no pending attempt (for
+/// example it was already connected), in which case the caller must not treat the action as a
+/// handshake cancel.
+fn cancel_pending_attempt(state: &SharedState, server_id: NodeId) -> Option<u64> {
+    let outcome = state.borrow_mut().session_mgr.disconnect(server_id);
+    if !outcome.cancels_pending() {
+        return None;
+    }
+    refresh_tree(state);
+    if state.borrow().active_server_id == Some(server_id) {
+        sync_canvas_to_server(state, server_id);
+    }
+    outcome.session_id()
 }
 
 fn new_profile_flow(state: &SharedState) {
@@ -1151,6 +1359,18 @@ fn new_profile_flow(state: &SharedState) {
                     input.password.as_deref(),
                 ) {
                     Ok(mut profile) => {
+                        let admission = {
+                            let s = st2.borrow();
+                            profile_lifecycle::check_admission(
+                                &s.profiles,
+                                profile.profile_id,
+                                Some(&path),
+                            )
+                        };
+                        if let Err(error) = admission {
+                            report_admission_failure(&st2, &error);
+                            return;
+                        }
                         let res = if input.mode == crate::crypto::ProtectionMode::RememberLocalKey {
                             profile
                                 .set_protection(input.mode, input.password.as_deref())
@@ -1160,15 +1380,9 @@ fn new_profile_flow(state: &SharedState) {
                         };
                         match res {
                             Ok(()) => {
-                                let pid = profile.profile_id;
-                                {
-                                    let mut s = st2.borrow_mut();
-                                    s.profiles.push(profile);
-                                    s.selected = Some(SelectedNode {
-                                        profile_id: pid,
-                                        node_id: pid,
-                                        kind: NodeKind::Profile,
-                                    });
+                                if let Err(error) = push_opened_profile(&st2, profile) {
+                                    report_admission_failure(&st2, &error);
+                                    return;
                                 }
                                 remember_open_profiles(&st2);
                                 refresh_tree(&st2);
@@ -1189,11 +1403,38 @@ fn new_profile_flow(state: &SharedState) {
     );
 }
 
-/// Make an opened profile the selected one, without touching disk.
-fn push_opened_profile(state: &SharedState, profile: OpenProfile) {
+/// Admit an opened profile at the single insertion point, then select it.
+///
+/// The identity is checked again here so a delayed password prompt or overlapping open
+/// request cannot slip a second copy into the workspace. Remembered-key and session-cache
+/// side effects happen only after admission succeeds.
+fn push_opened_profile(
+    state: &SharedState,
+    profile: OpenProfile,
+) -> Result<(), profile_lifecycle::AdmissionError> {
     let pid = profile.profile_id;
+    let path = profile.path.clone();
     {
         let mut s = state.borrow_mut();
+        profile_lifecycle::check_admission(&s.profiles, pid, path.as_deref())?;
+        if profile.protection == crate::crypto::ProtectionMode::RememberLocalKey
+            && let Err(error) = profile.remember_local_key_on_this_machine()
+        {
+            tracing::warn!(error = %error, profile_id = %pid, "could not save remembered unlock key");
+        }
+        if let Some(envelope) = profile.unlock_envelope() {
+            SESSION_UNLOCK_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                // The admitted envelope is the current proof for this identity; drop any
+                // older entry left by a changed protection header or master password.
+                cache.invalidate_profile(pid);
+                cache.insert(envelope, &profile.cek);
+            });
+        } else {
+            // The file now opens in another mode, so an earlier session-cache entry for the
+            // same identity must not survive as a stale unlock.
+            invalidate_session_unlock(pid);
+        }
         s.profiles.push(profile);
         s.selected = Some(SelectedNode {
             profile_id: pid,
@@ -1201,6 +1442,23 @@ fn push_opened_profile(state: &SharedState, profile: OpenProfile) {
             kind: NodeKind::Profile,
         });
     }
+    Ok(())
+}
+
+fn report_admission_failure(state: &SharedState, error: &profile_lifecycle::AdmissionError) {
+    let win = state.borrow().window.clone();
+    show_error_dialog(&win, error.title(), &error.message());
+}
+
+fn report_credential_error(state: &SharedState, error: &CredentialError) {
+    let win = state.borrow().window.clone();
+    show_error_dialog(
+        &win,
+        "Damaged Saved Credential",
+        &format!(
+            "{error}\n\nThe Profile file was not changed. The damaged credential must be replaced deliberately; the Profile cannot be opened until then."
+        ),
+    );
 }
 
 /// Record which profile files are open, so the next launch can reopen them.
@@ -1235,27 +1493,25 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str>) {
-    // Check if already open
-    {
-        let s = state.borrow();
-        let wanted = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if s.profiles.iter().any(|p| {
-            p.path.as_ref().is_some_and(|open| {
-                std::fs::canonicalize(open).unwrap_or_else(|_| open.clone()) == wanted
-            })
-        }) {
-            show_error_dialog(
-                &s.window,
-                "Already Open",
-                "This profile file is already open in the server tree.",
-            );
+    // Refuse known duplicates before unlocking or touching remembered-key state. The same
+    // check runs again at the final insertion point for delayed prompts.
+    if let Ok(header) = read_profile_header(&path) {
+        let failure = {
+            let s = state.borrow();
+            profile_lifecycle::check_admission(&s.profiles, header.profile_id, Some(&path)).err()
+        };
+        if let Some(error) = failure {
+            report_admission_failure(state, &error);
             return;
         }
     }
 
-    match try_open_profile(&path) {
+    match try_open_with_session_cache(&path) {
         Ok(OpenOutcome::Opened(profile)) => {
-            push_opened_profile(state, profile);
+            if let Err(error) = push_opened_profile(state, profile) {
+                report_admission_failure(state, &error);
+                return;
+            }
             remember_open_profiles(state);
             refresh_tree(state);
         }
@@ -1274,13 +1530,20 @@ fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str
                 let Some(pw) = maybe_pw else {
                     return;
                 };
-                match open_profile_with_password(&path_c, &pw) {
+                match open_profile_with_password_deferred_local_key(&path_c, &pw) {
                     Ok(profile) => {
-                        push_opened_profile(&st, profile);
+                        if let Err(error) = push_opened_profile(&st, profile) {
+                            report_admission_failure(&st, &error);
+                            return;
+                        }
                         remember_open_profiles(&st);
                         refresh_tree(&st);
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if let Some(credential) = error.downcast_ref::<CredentialError>() {
+                            report_credential_error(&st, credential);
+                            return;
+                        }
                         open_profile_flow(
                             &st,
                             path_c,
@@ -1290,9 +1553,13 @@ fn open_profile_flow(state: &SharedState, path: PathBuf, error_hint: Option<&str
                 }
             });
         }
-        Err(e) => {
+        Err(error) => {
+            if let Some(credential) = error.downcast_ref::<CredentialError>() {
+                report_credential_error(state, credential);
+                return;
+            }
             let win = state.borrow().window.clone();
-            show_error_dialog(&win, "Cannot Open Profile", &format!("{e:#}"));
+            show_error_dialog(&win, "Cannot Open Profile", &format!("{error:#}"));
         }
     }
 }
@@ -1504,7 +1771,8 @@ fn restore_open_profiles_at_startup(state: &SharedState) {
     if existing.is_empty() {
         return;
     }
-    RESTORE_QUEUE.with(|queue| queue.borrow_mut().extend(existing));
+    let distinct = distinct_profile_identities(existing);
+    RESTORE_QUEUE.with(|queue| queue.borrow_mut().extend(distinct));
     restore_next_profile(state);
 }
 
@@ -1516,15 +1784,47 @@ fn existing_profile_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     dedupe_paths(existing)
 }
 
+/// Keep the first remembered path for each Profile identity.
+///
+/// Save As copies and filesystem copies share a Profile ID. Restoring both would prompt for
+/// the same Profile twice and make Server/action routing ambiguous, so later copies are
+/// skipped before they can prompt. A path whose header cannot be read is left in the queue;
+/// the full open path will skip it with the normal unreadable-file handling.
+fn distinct_profile_identities(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut distinct = Vec::new();
+    for path in paths {
+        match read_profile_header(&path) {
+            Ok(header) if !seen.insert(header.profile_id) => {}
+            _ => distinct.push(path),
+        }
+    }
+    distinct
+}
+
 /// Open the next queued profile; stop when the queue is empty.
 fn restore_next_profile(state: &SharedState) {
     let Some(path) = RESTORE_QUEUE.with(|queue| queue.borrow_mut().pop_front()) else {
         return;
     };
-    match try_open_profile(&path) {
+    // A copied file can carry the identity of a Profile earlier in the queue. Skip it before
+    // prompting or changing any remembered-key state; distinct Profiles still restore.
+    let duplicate = {
+        let s = state.borrow();
+        read_profile_header(&path).is_ok_and(|header| {
+            profile_lifecycle::check_admission(&s.profiles, header.profile_id, Some(&path))
+                .is_err()
+        })
+    };
+    if duplicate {
+        restore_next_profile(state);
+        return;
+    }
+    match try_open_with_session_cache(&path) {
         Ok(OpenOutcome::Opened(profile)) => {
-            push_opened_profile(state, profile);
-            refresh_tree(state);
+            if push_opened_profile(state, profile).is_ok() {
+                refresh_tree(state);
+            }
             // No prompt was needed for this one, so carry straight on.
             restore_next_profile(state);
         }
@@ -1532,7 +1832,12 @@ fn restore_next_profile(state: &SharedState) {
             prompt_restore_password(state, path, protection, None);
         }
         // Unreadable or not a profile any more: skip it rather than interrupt the launch.
-        Err(_) => restore_next_profile(state),
+        Err(error) => {
+            if let Some(credential) = error.downcast_ref::<CredentialError>() {
+                report_credential_error(state, credential);
+            }
+            restore_next_profile(state);
+        }
     }
 }
 
@@ -1561,19 +1866,117 @@ fn prompt_restore_password(
             restore_next_profile(&st);
             return;
         };
-        match open_profile_with_password(&path, &pw) {
+        match open_profile_with_password_deferred_local_key(&path, &pw) {
             Ok(profile) => {
-                push_opened_profile(&st, profile);
-                refresh_tree(&st);
+                // Admission can only fail if a concurrent route inserted the same identity.
+                // Either way, restore must keep going with the distinct Profiles behind it.
+                if push_opened_profile(&st, profile).is_ok() {
+                    refresh_tree(&st);
+                }
                 restore_next_profile(&st);
             }
-            Err(_) => prompt_restore_password(
-                &st,
-                path_retry,
-                protection,
-                Some("Incorrect password or corrupted file. Please try again."),
-            ),
+            Err(error) => {
+                if let Some(credential) = error.downcast_ref::<CredentialError>() {
+                    report_credential_error(&st, credential);
+                    restore_next_profile(&st);
+                } else {
+                    prompt_restore_password(
+                        &st,
+                        path_retry,
+                        protection,
+                        Some("Incorrect password or corrupted file. Please try again."),
+                    );
+                }
+            }
         }
+    });
+}
+
+/// Persist permanent certificate trust without turning it into a whole-Profile save.
+fn handle_trusted_certificate(state: &SharedState, profile_id: Uuid, cert: TrustedCert) {
+    let outcome = {
+        let mut s = state.borrow_mut();
+        let Some(profile) = s.find_profile_mut(profile_id) else {
+            return;
+        };
+        profile_lifecycle::record_certificate_trust(profile, &cert, true)
+    };
+    match outcome {
+        profile_lifecycle::TrustOutcome::Persisted
+        | profile_lifecycle::TrustOutcome::AlreadyStored
+        | profile_lifecycle::TrustOutcome::SessionOnly => refresh_tree(state),
+        profile_lifecycle::TrustOutcome::NeedsProfileSave => {
+            offer_save_for_permanent_trust(state, profile_id, cert);
+        }
+        profile_lifecycle::TrustOutcome::NotSaved { reason } => {
+            let win = state.borrow().window.clone();
+            show_error_dialog(&win, "Certificate Trust Not Saved", &reason);
+            refresh_tree(state);
+        }
+    }
+}
+
+/// An unsaved Profile cannot promise permanent trust. Offer an explicit Save or Trust Once.
+fn offer_save_for_permanent_trust(state: &SharedState, profile_id: Uuid, cert: TrustedCert) {
+    let win = state.borrow().window.clone();
+    let dialog = gtk4::AlertDialog::builder()
+        .modal(true)
+        .message("Save this Profile to keep certificate trust?")
+        .detail(
+            "This Profile has not been saved to a file yet. Trust Forever is stored inside the portable Profile file, so it can only be kept permanently after an explicit Save.",
+        )
+        .buttons(["Trust Once Only", "Save Profile…"])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    let st = Rc::clone(state);
+    dialog.choose(Some(&win), gio::Cancellable::NONE, move |response| {
+        if response != Ok(1) {
+            return;
+        }
+        let (was_trusted, was_dirty) = {
+            let mut s = st.borrow_mut();
+            let Some(profile) = s.find_profile_mut(profile_id) else {
+                return;
+            };
+            let was_trusted = profile.payload.is_certificate_trusted(
+                &cert.host,
+                cert.port,
+                &cert.sha256_fingerprint,
+            );
+            let was_dirty = profile.dirty;
+            profile.payload.trust_certificate_record(cert.clone());
+            profile.dirty = true;
+            (was_trusted, was_dirty)
+        };
+        let st_saved = Rc::clone(&st);
+        let rollback_cert = cert.clone();
+        save_profile_flow(&st, profile_id, false, move |outcome| {
+            if outcome == SaveOutcome::Saved {
+                refresh_tree(&st_saved);
+                return;
+            }
+            {
+                let mut s = st_saved.borrow_mut();
+                if let Some(profile) = s.find_profile_mut(profile_id) {
+                    if !was_trusted {
+                        profile.payload.remove_trusted_certificate(
+                            &rollback_cert.host,
+                            rollback_cert.port,
+                            &rollback_cert.sha256_fingerprint,
+                        );
+                    }
+                    profile.dirty = was_dirty;
+                }
+            }
+            let win = st_saved.borrow().window.clone();
+            show_error_dialog(
+                &win,
+                "Certificate Trust Not Saved",
+                "The Profile was not saved, so permanent certificate trust was not kept. The certificate remains trusted for this session only.",
+            );
+            refresh_tree(&st_saved);
+        });
     });
 }
 
@@ -1689,7 +2092,12 @@ fn change_protection_flow(state: &SharedState, profile_id: Uuid) {
                     .transpose()
             };
             match res {
-                Ok(_) => refresh_tree(&st),
+                Ok(_) => {
+                    // The unlock envelope changed, so any cached session key is no longer
+                    // proof for this Profile. A later open must prompt unless re-unlocked.
+                    invalidate_session_unlock(profile_id);
+                    refresh_tree(&st);
+                }
                 Err(e) => show_error_dialog(
                     &st.borrow().window,
                     "Protection Update Failed",
@@ -1750,6 +2158,7 @@ fn close_profile_flow(state: &SharedState, profile_id: Uuid) {
 }
 
 fn reset_empty_canvas(state: &SharedState) {
+    state.borrow_mut().session_mgr.set_clipboard_active(None);
     let (canvas, status_label) = {
         let s = state.borrow();
         (s.canvas.clone(), s.status_label.clone())
@@ -1768,7 +2177,10 @@ fn finalize_close_profile(state: &SharedState, profile_id: Uuid) {
             .unwrap_or_default();
         active_cleared = profile_lifecycle::clears_active_server(&server_ids, s.active_server_id);
         for sid in &server_ids {
-            s.session_mgr.disconnect(*sid);
+            let outcome = s.session_mgr.disconnect(*sid);
+            if outcome.cancels_pending() {
+                dismiss_cert_prompt(*sid);
+            }
         }
         if active_cleared {
             s.active_server_id = None;
@@ -1856,9 +2268,8 @@ pub(crate) mod lifecycle_adapter_tests {
             profiles: vec![closing, unrelated],
             session_mgr: SessionManager::new(runtime, tx),
             selected: Some(SelectedNode { profile_id: closing_id, node_id: closing_id, kind: NodeKind::Profile }),
-            active_server_id: Some(active_server), last_remote_clipboard: String::new(),
-            last_remote_clipboard_files: Vec::new(), last_sent_local_clipboard: String::new(),
-            last_sent_local_files: Vec::new(), tree_view, canvas: pane.canvas,
+            active_server_id: Some(active_server), clipboard_reads: Default::default(),
+            tree_view, canvas: pane.canvas,
         }));
         refresh_tree(&state);
         (state, closing_id, unrelated_id, active_server)
@@ -2419,7 +2830,10 @@ fn apply_delete(
                 })
                 .unwrap_or_default();
             for sid in affected_servers {
-                s.session_mgr.disconnect(sid);
+                let outcome = s.session_mgr.disconnect(sid);
+                if outcome.cancels_pending() {
+                    dismiss_cert_prompt(sid);
+                }
                 if s.active_server_id == Some(sid) {
                     s.active_server_id = None;
                     cleared_active = true;
@@ -2606,7 +3020,43 @@ fn open_properties_flow(
 
 #[cfg(test)]
 mod restore_tests {
-    use super::existing_profile_paths;
+    use super::{distinct_profile_identities, existing_profile_paths};
+
+    /// Two files with the same Profile ID must contribute only one startup restore entry.
+    #[test]
+    fn startup_restore_keeps_one_path_per_profile_identity() {
+        use crate::crypto::file_format::save_profile_with_keys_dir;
+        use crate::crypto::{OpenProfile, ProtectionMode};
+
+        let dir = std::env::temp_dir()
+            .join(format!("rdpbandit-restore-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = dir.join("keys");
+        let mut original =
+            OpenProfile::create_new("Restore", ProtectionMode::Unprotected, None).unwrap();
+        let first = dir.join("first.rdpprof");
+        let copy = dir.join("copy.rdpprof");
+        save_profile_with_keys_dir(&original, &first, &keys).unwrap();
+        save_profile_with_keys_dir(&original, &copy, &keys).unwrap();
+        original.payload.name = "Distinct".to_owned();
+        original.profile_id = uuid::Uuid::new_v4();
+        let distinct = dir.join("distinct.rdpprof");
+        save_profile_with_keys_dir(&original, &distinct, &keys).unwrap();
+        // A path that is not a readable header must stay in the queue for the normal
+        // unreadable-file handling rather than disappearing here.
+        let unreadable = dir.join("unreadable.rdpprof");
+        std::fs::write(&unreadable, "{}").unwrap();
+
+        let kept = distinct_profile_identities(vec![
+            first.clone(),
+            copy,
+            distinct.clone(),
+            unreadable.clone(),
+        ]);
+        assert_eq!(kept, vec![first, distinct, unreadable], "the copy is skipped");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A remembered path that no longer exists must be dropped, not reported.
     #[test]
@@ -2768,7 +3218,6 @@ mod drop_slot_tests {
             dirty: false,
             ancestors: Vec::new(),
             box_levels: Vec::new(),
-            box_dark: false,
             depth: 1,
             group_position: None,
         }

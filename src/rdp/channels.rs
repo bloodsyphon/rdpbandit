@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -43,6 +43,49 @@ pub enum LocalClipboardContent {
         descriptors: Vec<FileDescriptor>,
         paths: Vec<PathBuf>,
     },
+}
+
+/// Foreground activation and generation of one connection's local clipboard offer.
+///
+/// The CLIPRDR backend consults this before serving text or file data, so an offer stops
+/// working as soon as its connection leaves the foreground or is replaced. Every new offer
+/// and every revocation advances the generation, invalidating data IDs locked against an
+/// earlier offer.
+#[derive(Debug, Default)]
+pub struct ClipboardOfferState {
+    // The low bit marks an active offer; the remaining bits are its generation.
+    state: AtomicU64,
+}
+
+impl ClipboardOfferState {
+    pub fn reserve(&self) -> u64 {
+        let old = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            Some((state & !1).wrapping_add(2))
+        }).expect("reservation always updates the offer state");
+        (old & !1).wrapping_add(2)
+    }
+
+    pub fn activate_reserved(&self, reservation: u64) -> bool {
+        self.state.compare_exchange(reservation, reservation | 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    #[cfg(test)]
+    fn activate(&self) {
+        let reservation = self.reserve();
+        assert!(self.activate_reserved(reservation));
+    }
+
+    pub fn revoke(&self) {
+        self.reserve();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.state.load(Ordering::SeqCst) & 1 != 0
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.load(Ordering::SeqCst) >> 1
+    }
 }
 
 /// Walk `roots` (files and folders, skipping symlinks) and build parallel
@@ -154,8 +197,9 @@ pub struct GtkCliprdrBackend {
     tx_event: async_channel::Sender<SessionEvent>,
     tx_cmd: mpsc::UnboundedSender<SessionCommand>,
     local_clip: Arc<Mutex<LocalClipboardContent>>,
+    offer: Arc<ClipboardOfferState>,
     negotiated_caps: ClipboardGeneralCapabilityFlags,
-    locked_local_paths: HashMap<u32, Vec<PathBuf>>,
+    locked_local_paths: HashMap<u32, (u64, Vec<PathBuf>)>,
     staging: RemoteFileStaging,
     temp_dir: String,
 }
@@ -170,6 +214,7 @@ impl GtkCliprdrBackend {
         tx_event: async_channel::Sender<SessionEvent>,
         tx_cmd: mpsc::UnboundedSender<SessionCommand>,
         local_clip: Arc<Mutex<LocalClipboardContent>>,
+        offer: Arc<ClipboardOfferState>,
     ) -> Self {
         let staging_root = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -182,6 +227,7 @@ impl GtkCliprdrBackend {
             tx_event,
             tx_cmd,
             local_clip,
+            offer,
             negotiated_caps: ClipboardGeneralCapabilityFlags::empty(),
             locked_local_paths: HashMap::new(),
             staging: RemoteFileStaging::new(staging_root),
@@ -190,15 +236,20 @@ impl GtkCliprdrBackend {
     }
 
     fn send_initial_format_list(&self) {
-        let formats = self.local_clip.lock().ok().and_then(|guard| match &*guard {
-            LocalClipboardContent::Text(text) if !text.is_empty() => Some(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]),
-            _ => None,
-        }).unwrap_or_default();
+        let formats = if self.offer.is_active() {
+            self.local_clip.lock().ok().and_then(|guard| match &*guard {
+                LocalClipboardContent::Text(text) if !text.is_empty() => Some(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]),
+                _ => None,
+            }).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let _ = self.tx_cmd.send(SessionCommand::Cliprdr(ClipboardMessage::SendInitiateCopy(formats)));
     }
 
     fn advertise_staged_files_if_ready(&self) {
-        if let Ok(guard) = self.local_clip.lock()
+        if self.offer.is_active()
+            && let Ok(guard) = self.local_clip.lock()
             && let LocalClipboardContent::Files { descriptors, .. } = &*guard
             && !descriptors.is_empty()
             && self.negotiated_caps.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
@@ -226,10 +277,16 @@ impl GtkCliprdrBackend {
     }
 
     fn resolve_upload_path(&self, index: i32, data_id: Option<u32>) -> Option<PathBuf> {
+        if !self.offer.is_active() {
+            return None;
+        }
         let idx = usize::try_from(index).ok()?;
         if let Some(id) = data_id
-            && let Some(snapshot) = self.locked_local_paths.get(&id)
+            && let Some((locked_generation, snapshot)) = self.locked_local_paths.get(&id)
         {
+            if *locked_generation != self.offer.generation() {
+                return None;
+            }
             return snapshot.get(idx).cloned();
         }
         let guard = self.local_clip.lock().ok()?;
@@ -299,23 +356,26 @@ impl CliprdrBackend for GtkCliprdrBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        let text = self
-            .local_clip
-            .lock()
-            .ok()
-            .and_then(|guard| match &*guard {
-                LocalClipboardContent::Text(t) => Some(t.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let response: OwnedFormatDataResponse = if request.format == ClipboardFormatId::CF_UNICODETEXT
-        {
-            FormatDataResponse::new_unicode_string(&text).into_owned()
-        } else if request.format == ClipboardFormatId::CF_TEXT {
-            FormatDataResponse::new_string(&text).into_owned()
-        } else {
+        let response: OwnedFormatDataResponse = if !self.offer.is_active() {
             FormatDataResponse::new_error().into_owned()
+        } else {
+            let text = self
+                .local_clip
+                .lock()
+                .ok()
+                .and_then(|guard| match &*guard {
+                    LocalClipboardContent::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            if request.format == ClipboardFormatId::CF_UNICODETEXT {
+                FormatDataResponse::new_unicode_string(&text).into_owned()
+            } else if request.format == ClipboardFormatId::CF_TEXT {
+                FormatDataResponse::new_string(&text).into_owned()
+            } else {
+                FormatDataResponse::new_error().into_owned()
+            }
         };
 
         let _ = self
@@ -343,6 +403,10 @@ impl CliprdrBackend for GtkCliprdrBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        if !self.offer.is_active() {
+            self.send_file_contents_resp(FileContentsResponse::new_error(request.stream_id));
+            return;
+        }
         let Some(path) = self.resolve_upload_path(request.index, request.data_id) else {
             self.send_file_contents_resp(FileContentsResponse::new_error(request.stream_id));
             return;
@@ -410,13 +474,16 @@ impl CliprdrBackend for GtkCliprdrBackend {
     }
 
     fn on_lock(&mut self, data_id: LockDataId) {
+        if !self.offer.is_active() {
+            return;
+        }
         if self.locked_local_paths.len() >= MAX_LOCKED_FILE_LISTS {
             return;
         }
         if let Ok(guard) = self.local_clip.lock()
             && let LocalClipboardContent::Files { paths, .. } = &*guard
         {
-            self.locked_local_paths.insert(data_id.0, paths.clone());
+            self.locked_local_paths.insert(data_id.0, (self.offer.generation(), paths.clone()));
         }
     }
 
@@ -640,6 +707,7 @@ mod tests {
             tx_event,
             tx_cmd,
             local_clip,
+            Arc::new(ClipboardOfferState::default()),
         );
         backend.staging = RemoteFileStaging::new(base.join("staging"));
         backend.on_process_negotiated_capabilities(
@@ -719,6 +787,7 @@ mod tests {
         }));
         let (mut backend, _rx_ev, mut rx_cmd) = make_backend(&root, Arc::clone(&clip));
 
+        backend.offer.activate();
         backend.on_lock(LockDataId(77));
         // Mutate live clipboard after lock; locked requests must keep working
         *clip.lock().unwrap() = LocalClipboardContent::Text("replaced".to_owned());
@@ -1058,6 +1127,193 @@ mod tests {
             panic!("expected SendInitiatePaste");
         };
         assert!(client.initiate_paste(fmt_id).is_ok());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_background_connection_does_not_advertise_staged_files() {
+        let root = unique_test_dir("background_advertise");
+        let clip = Arc::new(Mutex::new(LocalClipboardContent::Files {
+            descriptors: vec![FileDescriptor::new("staged.txt")],
+            paths: vec![root.join("staged.txt")],
+        }));
+        let (mut backend, _rx_ev, mut rx_cmd) = make_backend(&root, clip);
+
+        backend.on_ready();
+        assert!(
+            rx_cmd.try_recv().is_err(),
+            "an inactive offer must not be advertised to the remote"
+        );
+
+        backend.offer.activate();
+        backend.on_ready();
+        let SessionCommand::Cliprdr(ClipboardMessage::SendInitiateFileCopy(descriptors)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected a foreground file offer");
+        };
+        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors[0].name, "staged.txt");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn revoked_offer_refuses_text_and_file_reads_at_the_cliprdr_seam() {
+        let root = unique_test_dir("revoked");
+        let fpath = root.join("secret.bin");
+        let payload = b"private clipboard data";
+        fs::write(&fpath, payload).unwrap();
+
+        let (descs, paths) = collect_local_file_entries(&[fpath]);
+        let clip = Arc::new(Mutex::new(LocalClipboardContent::Files {
+            descriptors: descs,
+            paths,
+        }));
+        let (mut backend, _rx_ev, mut rx_cmd) = make_backend(&root, Arc::clone(&clip));
+        backend.offer.activate();
+        backend.on_lock(LockDataId(5));
+
+        // The foreground offer serves a locked read.
+        backend.on_file_contents_request(FileContentsRequest {
+            stream_id: 1,
+            index: 0,
+            flags: FileContentsFlags::SIZE,
+            position: 0,
+            requested_size: 0,
+            data_id: Some(5),
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFileContentsResponse(active)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected active SIZE response");
+        };
+        assert_eq!(active.data_as_size().unwrap(), payload.len() as u64);
+
+        // Moving the connection to the background revokes the offer. The gate must refuse
+        // every later CLIPRDR request on its own, even before the staged clip is cleared.
+        backend.offer.revoke();
+
+        backend.on_format_data_request(FormatDataRequest {
+            format: ClipboardFormatId::CF_UNICODETEXT,
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFormatData(text_response)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected format data response");
+        };
+        assert!(text_response.is_error());
+
+        backend.on_file_contents_request(FileContentsRequest {
+            stream_id: 2,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: payload.len() as u32,
+            data_id: Some(5),
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFileContentsResponse(file_response)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected file contents response");
+        };
+        assert!(file_response.is_error());
+
+        // A lock accepted while background must not create a snapshot for later offers.
+        backend.on_lock(LockDataId(6));
+        assert!(!backend.locked_local_paths.contains_key(&6));
+        assert!(rx_cmd.try_recv().is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_new_offer_generation_rejects_stale_locked_file_snapshots() {
+        let root = unique_test_dir("offer_generation");
+        let old_path = root.join("old.bin");
+        let new_path = root.join("new.bin");
+        fs::write(&old_path, b"old").unwrap();
+        fs::write(&new_path, b"new-data").unwrap();
+
+        let (old_descs, old_paths) = collect_local_file_entries(&[old_path]);
+        let clip = Arc::new(Mutex::new(LocalClipboardContent::Files {
+            descriptors: old_descs,
+            paths: old_paths,
+        }));
+        let (mut backend, _rx_ev, mut rx_cmd) = make_backend(&root, Arc::clone(&clip));
+        backend.offer.activate();
+        backend.on_lock(LockDataId(9));
+
+        backend.offer.revoke();
+        let (new_descs, new_paths) = collect_local_file_entries(&[new_path]);
+        *clip.lock().unwrap() = LocalClipboardContent::Files {
+            descriptors: new_descs,
+            paths: new_paths,
+        };
+        backend.offer.activate();
+        backend.on_lock(LockDataId(10));
+
+        // The lock from the previous offer is stale even though the same data id is asked for.
+        backend.on_file_contents_request(FileContentsRequest {
+            stream_id: 1,
+            index: 0,
+            flags: FileContentsFlags::SIZE,
+            position: 0,
+            requested_size: 0,
+            data_id: Some(9),
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFileContentsResponse(stale)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected stale response");
+        };
+        assert!(stale.is_error());
+
+        backend.on_file_contents_request(FileContentsRequest {
+            stream_id: 2,
+            index: 0,
+            flags: FileContentsFlags::SIZE,
+            position: 0,
+            requested_size: 0,
+            data_id: Some(10),
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFileContentsResponse(current)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected current response");
+        };
+        assert_eq!(current.data_as_size().unwrap(), 8);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inactive_offer_does_not_advertise_or_answer_text() {
+        let root = unique_test_dir("inactive");
+        let clip = Arc::new(Mutex::new(LocalClipboardContent::Text(
+            "must not leak".to_owned(),
+        )));
+        let (mut backend, _rx_ev, mut rx_cmd) = make_backend(&root, clip);
+
+        backend.send_initial_format_list();
+        let SessionCommand::Cliprdr(ClipboardMessage::SendInitiateCopy(formats)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected format list");
+        };
+        assert!(formats.is_empty(), "background connection has nothing to advertise");
+
+        backend.on_format_data_request(FormatDataRequest {
+            format: ClipboardFormatId::CF_UNICODETEXT,
+        });
+        let SessionCommand::Cliprdr(ClipboardMessage::SendFormatData(response)) =
+            rx_cmd.try_recv().unwrap()
+        else {
+            panic!("expected format data response");
+        };
+        assert!(response.is_error());
+        assert!(rx_cmd.try_recv().is_err());
 
         let _ = fs::remove_dir_all(root);
     }

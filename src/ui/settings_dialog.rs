@@ -5,10 +5,93 @@ use gtk4::prelude::*;
 
 use crate::crypto::{Cek, ProtectionMode, decrypt_secret, encrypt_secret};
 use crate::model::{
-    AudioMode, CodecPreference, ColorDepth, EffectiveSettings, ExperienceData, ExperiencePreset,
-    KeyboardPassthrough, NodeKind, NodeSettings, ResizeBehavior, ResolutionMode, ServerIdentity,
-    StandardResolution,
+    AudioMode, CodecPreference, ColorDepth, EffectiveCodec, EffectiveSettings, EncryptedBlob,
+    ExperienceData, ExperiencePreset, KeyboardPassthrough, NodeKind, NodeSettings, ResizeBehavior,
+    ResolutionMode, ServerIdentity, StandardResolution,
 };
+
+/// Supported graphics-codec choices exposed by the Experience tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodecChoice {
+    Automatic,
+    Uncompressed,
+}
+
+const CODEC_CHOICE_LABELS: [&str; 2] = [
+    "Automatic - advertise RemoteFX (server decides)",
+    "Uncompressed bitmap updates only (server decides)",
+];
+
+impl CodecChoice {
+    const fn index(self) -> u32 {
+        match self {
+            Self::Automatic => 0,
+            Self::Uncompressed => 1,
+        }
+    }
+
+    const fn preference(self) -> CodecPreference {
+        match self {
+            Self::Automatic => CodecPreference::Auto,
+            Self::Uncompressed => CodecPreference::Uncompressed,
+        }
+    }
+
+    const fn from_preference(preference: CodecPreference) -> Self {
+        match preference.effective_codec() {
+            EffectiveCodec::Automatic => Self::Automatic,
+            EffectiveCodec::Uncompressed => Self::Uncompressed,
+        }
+    }
+
+    const fn from_dropdown(index: u32) -> Self {
+        if index == 1 {
+            Self::Uncompressed
+        } else {
+            Self::Automatic
+        }
+    }
+}
+
+fn saved_codec_label(preference: CodecPreference) -> &'static str {
+    match preference {
+        CodecPreference::Auto => "Automatic",
+        CodecPreference::Avc444Quality => "H.264 / AVC 444",
+        CodecPreference::Avc420Smooth => "H.264 / AVC 420",
+        CodecPreference::RemoteFxProgressive => "RemoteFX Progressive",
+        CodecPreference::Uncompressed => "Uncompressed",
+    }
+}
+
+fn effective_codec_label(codec: EffectiveCodec) -> &'static str {
+    match codec {
+        EffectiveCodec::Automatic => "the RemoteFX codec (automatic)",
+        EffectiveCodec::Uncompressed => "uncompressed bitmap updates only",
+    }
+}
+
+fn codec_note_text(preference: CodecPreference) -> String {
+    let effective = effective_codec_label(preference.effective_codec());
+    if preference.is_supported() {
+        format!(
+            "Preference only: the client advertises {effective}; the server chooses the final codec during negotiation."
+        )
+    } else {
+        format!(
+            "Saved preference \"{}\" is not supported by this client; connections use {effective}. The saved value is kept unless you choose another codec.",
+            saved_codec_label(preference)
+        )
+    }
+}
+
+/// Persisted codec value. An explicit choice replaces the saved preference; otherwise the saved
+/// value survives open/save and unrelated edits, including legacy codecs this build cannot use.
+fn codec_preference_for_save(
+    saved: CodecPreference,
+    intentional_choice: Option<CodecPreference>,
+) -> CodecPreference {
+    intentional_choice.unwrap_or(saved)
+}
 
 /// Input payload returned when user clicks Apply/OK in the uniform 5-tab Settings dialog.
 pub struct SettingsSaveResult {
@@ -30,6 +113,58 @@ pub struct SettingsDialogInput {
     pub node_settings: NodeSettings,
     pub parent_effective: EffectiveSettings,
     pub cek: Cek,
+}
+
+/// What the dialog knows about a password stored on the node being edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoredPasswordState {
+    Missing,
+    Readable(String),
+    /// The blob exists but the Profile key cannot read it. Keep it unless replaced.
+    Unreadable(EncryptedBlob),
+}
+
+impl StoredPasswordState {
+    fn visible_text(&self) -> String {
+        match self {
+            Self::Readable(text) => text.clone(),
+            Self::Missing | Self::Unreadable(_) => String::new(),
+        }
+    }
+
+    fn unreadable_blob(&self) -> Option<&EncryptedBlob> {
+        match self {
+            Self::Unreadable(blob) => Some(blob),
+            Self::Missing | Self::Readable(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PasswordSavePlan {
+    Clear,
+    Preserve(EncryptedBlob),
+    Replace(String),
+}
+
+/// Decide what a blank password field means without destroying unreadable credential data.
+pub(crate) fn password_save_plan(
+    entered: &str,
+    unreadable: Option<&EncryptedBlob>,
+) -> PasswordSavePlan {
+    if !entered.is_empty() {
+        PasswordSavePlan::Replace(entered.to_owned())
+    } else if let Some(blob) = unreadable {
+        PasswordSavePlan::Preserve(blob.clone())
+    } else {
+        PasswordSavePlan::Clear
+    }
+}
+
+struct OwnCredentialState {
+    username: String,
+    domain: String,
+    password: StoredPasswordState,
 }
 
 /// Uniform 5-tab Settings dialog shared identically by Profile, Group, and Server nodes.
@@ -149,25 +284,54 @@ pub fn show_settings_dialog<F, P>(
     let domain_entry = gtk4::Entry::new();
     domain_entry.set_hexpand(true);
 
-    let own_pw_decrypted = ns
+    let own_password = match ns.credentials.value.password.as_ref() {
+        None => StoredPasswordState::Missing,
+        Some(blob) => match decrypt_secret(&input.cek, blob) {
+            Ok(secret) => StoredPasswordState::Readable(secret.to_string()),
+            Err(_) => StoredPasswordState::Unreadable(blob.clone()),
+        },
+    };
+    let parent_password_unreadable = parent_eff
         .credentials
-        .value
         .password
         .as_ref()
-        .and_then(|blob| decrypt_secret(&input.cek, blob).ok())
-        .map(|z| z.to_string())
-        .unwrap_or_default();
-
-    let own_cred_state = Rc::new(RefCell::new((
-        ns.credentials.value.username.clone(),
-        own_pw_decrypted,
-        ns.credentials.value.domain.clone(),
-    )));
+        .is_some_and(|blob| decrypt_secret(&input.cek, blob).is_err());
+    let own_cred_state = Rc::new(RefCell::new(OwnCredentialState {
+        username: ns.credentials.value.username.clone(),
+        domain: ns.credentials.value.domain.clone(),
+        password: own_password,
+    }));
 
     add_grid_row(&cred_grid, 0, "Username:", &user_entry);
     add_grid_row(&cred_grid, 1, "Password:", &pass_entry);
     add_grid_row(&cred_grid, 2, "Domain:", &domain_entry);
     cred_box.append(&cred_grid);
+
+    let cred_warning = gtk4::Label::new(None);
+    cred_warning.set_xalign(0.0);
+    cred_warning.set_wrap(true);
+    cred_warning.add_css_class("warning");
+    cred_warning.set_visible(false);
+    cred_box.append(&cred_warning);
+
+    let update_cred_warning = {
+        let cred_warning = cred_warning.clone();
+        let own_cred_state = Rc::clone(&own_cred_state);
+        Rc::new(move |inheriting: bool, entered: &str| {
+            let own_unreadable = own_cred_state.borrow().password.unreadable_blob().is_some();
+            let text = if inheriting && parent_password_unreadable {
+                "The inherited saved password could not be read. Replace it at the node that supplies it; connections report a credential error until then."
+            } else if !inheriting && own_unreadable && entered.is_empty() {
+                "The saved password on this node could not be read. It is kept unchanged unless you type a replacement."
+            } else if !inheriting && own_unreadable {
+                "A saved password on this node was unreadable. This replacement will be saved when you apply the dialog."
+            } else {
+                ""
+            };
+            cred_warning.set_text(text);
+            cred_warning.set_visible(!text.is_empty());
+        })
+    };
 
     let sync_cred_ui = {
         let cred_grid = cred_grid.clone();
@@ -176,10 +340,12 @@ pub fn show_settings_dialog<F, P>(
         let domain_entry = domain_entry.clone();
         let own_cred_state = Rc::clone(&own_cred_state);
         let parent_cred = parent_eff.credentials.clone();
+        let update_cred_warning = Rc::clone(&update_cred_warning);
         move |inheriting: bool| {
             cred_grid.set_sensitive(!inheriting);
             if inheriting {
                 user_entry.set_text(&parent_cred.username);
+                pass_entry.set_placeholder_text(None);
                 pass_entry.set_text(if parent_cred.password.is_some() {
                     "••••••••"
                 } else {
@@ -188,10 +354,17 @@ pub fn show_settings_dialog<F, P>(
                 domain_entry.set_text(&parent_cred.domain);
             } else {
                 let own = own_cred_state.borrow();
-                user_entry.set_text(&own.0);
-                pass_entry.set_text(&own.1);
-                domain_entry.set_text(&own.2);
+                user_entry.set_text(&own.username);
+                if own.password.unreadable_blob().is_some() {
+                    pass_entry.set_placeholder_text(Some("Saved password unreadable — type a replacement"));
+                } else {
+                    pass_entry.set_placeholder_text(None);
+                }
+                pass_entry.set_text(&own.password.visible_text());
+                domain_entry.set_text(&own.domain);
             }
+            let entered = pass_entry.text().to_string();
+            update_cred_warning(inheriting, &entered);
         }
     };
     sync_cred_ui(!is_root && ns.credentials.inherit);
@@ -200,17 +373,42 @@ pub fn show_settings_dialog<F, P>(
         let pass_entry = pass_entry.clone();
         let domain_entry = domain_entry.clone();
         let own_cred_state = Rc::clone(&own_cred_state);
+        let sync_cred_ui = sync_cred_ui.clone();
+        let update_cred_warning = Rc::clone(&update_cred_warning);
         cred_inherit.connect_toggled(move |chk| {
-            if !chk.is_active() {
-                sync_cred_ui(false);
-            } else {
-                *own_cred_state.borrow_mut() = (
-                    user_entry.text().to_string(),
-                    pass_entry.text().to_string(),
-                    domain_entry.text().to_string(),
-                );
-                sync_cred_ui(true);
+            let inheriting = chk.is_active();
+            if inheriting {
+                let entered = pass_entry.text().to_string();
+                let mut own = own_cred_state.borrow_mut();
+                own.username = user_entry.text().to_string();
+                own.domain = domain_entry.text().to_string();
+                match &own.password {
+                    StoredPasswordState::Unreadable(_) if entered.is_empty() => {
+                        // A blank field is not permission to destroy an unreadable blob.
+                    }
+                    _ => {
+                        own.password = if entered.is_empty() {
+                            StoredPasswordState::Missing
+                        } else {
+                            StoredPasswordState::Readable(entered.clone())
+                        };
+                    }
+                }
+                drop(own);
             }
+            sync_cred_ui(inheriting);
+            let entered = pass_entry.text().to_string();
+            update_cred_warning(inheriting, &entered);
+        });
+    }
+    {
+        let pass_entry_for_signal = pass_entry.clone();
+        let cred_inherit_for_signal = cred_inherit.clone();
+        let update_cred_warning = Rc::clone(&update_cred_warning);
+        pass_entry_for_signal.connect_changed(move |entry| {
+            let inheriting = !is_root && cred_inherit_for_signal.is_active();
+            let entered = entry.text().to_string();
+            update_cred_warning(inheriting, &entered);
         });
     }
     notebook.append_page(&cred_box, Some(&gtk4::Label::new(Some("Credentials"))));
@@ -346,11 +544,12 @@ pub fn show_settings_dialog<F, P>(
     let custom_w = gtk4::SpinButton::with_range(200.0, 8192.0, 2.0);
     let custom_h = gtk4::SpinButton::with_range(200.0, 8192.0, 1.0);
     let resize_behavior_dd = gtk4::DropDown::from_strings(&[
-        "Automatically reconnect with new aspect ratio",
-        "Maintain current aspect ratio (black bars)",
+        "Resize remote desktop in place (recommended)",
+        "Keep resolution and scale locally (black bars)",
+        "Reconnect with new size (legacy)",
     ]);
     let resize_hint = gtk4::Label::new(Some(
-        "Aspect ratio is always preserved with black bars instead of stretching. Choose reconnect to adapt the remote desktop to the resized window.",
+        "Match Pane Size resizes the existing connection through RDP Display Control when the window or divider changes. If the server cannot resize, the desktop is scaled locally and the session stays connected. Reconnect is a separate legacy option and starts a new session.",
     ));
     resize_hint.set_wrap(true);
     resize_hint.set_xalign(0.0);
@@ -368,10 +567,14 @@ pub fn show_settings_dialog<F, P>(
         let preset_dd = preset_dd.clone();
         let custom_w = custom_w.clone();
         let custom_h = custom_h.clone();
+        let resize_behavior_dd = resize_behavior_dd.clone();
         move |mode_idx: u32| {
             preset_dd.set_sensitive(mode_idx == 1);
             custom_w.set_sensitive(mode_idx == 2);
             custom_h.set_sensitive(mode_idx == 2);
+            // Fixed presets and custom dimensions never resize dynamically; keep the saved
+            // choice visible but make it clear that it has no effect on those modes.
+            resize_behavior_dd.set_sensitive(mode_idx == 0);
         }
     };
     {
@@ -414,11 +617,7 @@ pub fn show_settings_dialog<F, P>(
                     sync(2);
                 }
             }
-            let resize_idx = match d.effective_resize_behavior() {
-                ResizeBehavior::AutoReconnectNewAspectRatio => 0,
-                ResizeBehavior::MaintainAspectRatio => 1,
-            };
-            resize_behavior_dd.set_selected(resize_idx);
+            resize_behavior_dd.set_selected(resize_behavior_index(d.effective_resize_behavior()));
         }
     };
     let read_disp_widgets = {
@@ -442,12 +641,10 @@ pub fn show_settings_dialog<F, P>(
                 },
                 _ => ResolutionMode::DynamicPane,
             };
-            let behavior = match resize_behavior_dd.selected() {
-                0 => ResizeBehavior::AutoReconnectNewAspectRatio,
-                _ => ResizeBehavior::MaintainAspectRatio,
-            };
+            let behavior = resize_behavior_from_index(resize_behavior_dd.selected());
             crate::model::DisplayData {
                 resolution_mode: mode,
+                // `dynamic_resize` is the legacy reconnect flag, not the new in-place mode.
                 dynamic_resize: behavior == ResizeBehavior::AutoReconnectNewAspectRatio,
                 resize_behavior: Some(behavior),
             }
@@ -496,14 +693,19 @@ pub fn show_settings_dialog<F, P>(
     let cb_drag = gtk4::CheckButton::with_label("Show window contents while dragging");
     let cb_anim = gtk4::CheckButton::with_label("Menu and window animations");
     let cb_theme = gtk4::CheckButton::with_label("Visual styles / themes");
-    let codec_dd = gtk4::DropDown::from_strings(&[
-        "Auto",
-        "H.264 / AVC 444 (Sharpest)",
-        "H.264 / AVC 420 (Smoother)",
-        "RemoteFX Progressive",
-        "Uncompressed",
-    ]);
-    let cb_bcache = gtk4::CheckButton::with_label("Persistent bitmap caching");
+    let codec_dd = gtk4::DropDown::from_strings(&CODEC_CHOICE_LABELS);
+    let codec_note = gtk4::Label::new(None);
+    codec_note.set_xalign(0.0);
+    codec_note.set_wrap(true);
+    codec_note.add_css_class("dim-label");
+    let cb_bcache = gtk4::CheckButton::with_label(
+        "Persistent bitmap caching (unavailable in this client; saved value kept)",
+    );
+    cb_bcache.set_sensitive(false);
+    cb_bcache.set_tooltip_text(Some(
+        "The bundled IronRDP connector does not advertise a bitmap cache. This saved preference is kept in the profile but has no effect on connections.",
+    ));
+    cb_bcache.set_active(ns.experience.value.bitmap_caching);
     let cb_comp = gtk4::CheckButton::with_label("Bulk compression (RDP 6.1)");
 
     add_grid_row(&exp_grid, 0, "Connection Preset:", &preset_exp_dd);
@@ -513,13 +715,20 @@ pub fn show_settings_dialog<F, P>(
     exp_grid.attach(&cb_drag, 0, 4, 2, 1);
     exp_grid.attach(&cb_anim, 0, 5, 2, 1);
     exp_grid.attach(&cb_theme, 0, 6, 2, 1);
-    add_grid_row(&exp_grid, 7, "Graphics Codec:", &codec_dd);
-    exp_grid.attach(&cb_bcache, 0, 8, 2, 1);
-    exp_grid.attach(&cb_comp, 0, 9, 2, 1);
+    add_grid_row(&exp_grid, 7, "Graphics Codec Preference:", &codec_dd);
+    exp_grid.attach(&codec_note, 0, 8, 2, 1);
+    exp_grid.attach(&cb_bcache, 0, 9, 2, 1);
+    exp_grid.attach(&cb_comp, 0, 10, 2, 1);
     exp_box.append(&exp_grid);
 
     let updating_exp = Rc::new(std::cell::Cell::new(false));
     let own_exp = Rc::new(RefCell::new(ns.experience.value.clone()));
+    let saved_bitmap_caching = ns.experience.value.bitmap_caching;
+    let saved_codec_preference = ns.experience.value.codec_preference;
+    // Only an intentional codec choice replaces a saved value. Opening, saving, or editing an
+    // unrelated field must keep legacy preferences intact for round-trip portability.
+    let codec_choice: Rc<std::cell::Cell<Option<CodecPreference>>> =
+        Rc::new(std::cell::Cell::new(None));
 
     let apply_exp_widgets = {
         let preset_exp_dd = preset_exp_dd.clone();
@@ -530,7 +739,7 @@ pub fn show_settings_dialog<F, P>(
         let cb_anim = cb_anim.clone();
         let cb_theme = cb_theme.clone();
         let codec_dd = codec_dd.clone();
-        let cb_bcache = cb_bcache.clone();
+        let codec_note = codec_note.clone();
         let cb_comp = cb_comp.clone();
         let updating = Rc::clone(&updating_exp);
         move |e: &ExperienceData| {
@@ -551,14 +760,8 @@ pub fn show_settings_dialog<F, P>(
             cb_drag.set_active(e.full_window_drag);
             cb_anim.set_active(e.menu_animations);
             cb_theme.set_active(e.visual_themes);
-            codec_dd.set_selected(match e.codec_preference {
-                CodecPreference::Auto => 0,
-                CodecPreference::Avc444Quality => 1,
-                CodecPreference::Avc420Smooth => 2,
-                CodecPreference::RemoteFxProgressive => 3,
-                CodecPreference::Uncompressed => 4,
-            });
-            cb_bcache.set_active(e.bitmap_caching);
+            codec_dd.set_selected(CodecChoice::from_preference(e.codec_preference).index());
+            codec_note.set_text(&codec_note_text(e.codec_preference));
             cb_comp.set_active(e.bulk_compression);
             updating.set(false);
         }
@@ -571,8 +774,7 @@ pub fn show_settings_dialog<F, P>(
         let cb_drag = cb_drag.clone();
         let cb_anim = cb_anim.clone();
         let cb_theme = cb_theme.clone();
-        let codec_dd = codec_dd.clone();
-        let cb_bcache = cb_bcache.clone();
+        let codec_choice = Rc::clone(&codec_choice);
         let cb_comp = cb_comp.clone();
         move || ExperienceData {
             preset: match preset_exp_dd.selected() {
@@ -591,20 +793,18 @@ pub fn show_settings_dialog<F, P>(
             full_window_drag: cb_drag.is_active(),
             menu_animations: cb_anim.is_active(),
             visual_themes: cb_theme.is_active(),
-            codec_preference: match codec_dd.selected() {
-                1 => CodecPreference::Avc444Quality,
-                2 => CodecPreference::Avc420Smooth,
-                3 => CodecPreference::RemoteFxProgressive,
-                4 => CodecPreference::Uncompressed,
-                _ => CodecPreference::Auto,
-            },
-            bitmap_caching: cb_bcache.is_active(),
+            codec_preference: codec_preference_for_save(
+                saved_codec_preference,
+                codec_choice.get(),
+            ),
+            bitmap_caching: saved_bitmap_caching,
             bulk_compression: cb_comp.is_active(),
         }
     };
 
     {
         let apply = apply_exp_widgets.clone();
+        let codec_choice = Rc::clone(&codec_choice);
         let updating = Rc::clone(&updating_exp);
         preset_exp_dd.connect_selected_notify(move |dd| {
             if updating.get() {
@@ -616,7 +816,9 @@ pub fn show_settings_dialog<F, P>(
                 2 => ExperiencePreset::LowSpeedFast,
                 _ => return,
             };
-            apply(&ExperienceData::from_preset(preset));
+            let preset_data = ExperienceData::from_preset(preset);
+            codec_choice.set(Some(preset_data.codec_preference));
+            apply(&preset_data);
         });
     }
     let mark_custom = {
@@ -630,13 +832,28 @@ pub fn show_settings_dialog<F, P>(
             }
         }
     };
-    for cb in [&cb_wall, &cb_font, &cb_drag, &cb_anim, &cb_theme, &cb_bcache, &cb_comp] {
+    for cb in [&cb_wall, &cb_font, &cb_drag, &cb_anim, &cb_theme, &cb_comp] {
         let mc = mark_custom.clone();
         cb.connect_toggled(move |_| mc());
     }
-    for dd in [&bpp_dd, &codec_dd] {
+    {
         let mc = mark_custom.clone();
-        dd.connect_selected_notify(move |_| mc());
+        bpp_dd.connect_selected_notify(move |_| mc());
+    }
+    {
+        let mc = mark_custom.clone();
+        let codec_choice = Rc::clone(&codec_choice);
+        let codec_note = codec_note.clone();
+        let updating = Rc::clone(&updating_exp);
+        codec_dd.connect_selected_notify(move |dd| {
+            if updating.get() {
+                return;
+            }
+            let preference = CodecChoice::from_dropdown(dd.selected()).preference();
+            codec_choice.set(Some(preference));
+            codec_note.set_text(&codec_note_text(preference));
+            mc();
+        });
     }
 
     if !is_root && ns.experience.inherit {
@@ -654,7 +871,8 @@ pub fn show_settings_dialog<F, P>(
         exp_inherit.connect_toggled(move |chk| {
             let inh = chk.is_active();
             if inh {
-                *own_exp.borrow_mut() = read();
+                let snapshot = read();
+                *own_exp.borrow_mut() = snapshot;
                 apply(&parent_exp);
             } else {
                 apply(&own_exp.borrow());
@@ -724,25 +942,32 @@ pub fn show_settings_dialog<F, P>(
 
         // Build NodeSettings preserving own settings when inherit is active
         let cred_inh = !is_root && cred_inherit.is_active();
-        let (cred_user, cred_pw_plain, cred_dom) = if cred_inh {
-            own_cred_state.borrow().clone()
+        let (cred_user, cred_pw_plain, cred_dom, unreadable_pw) = if cred_inh {
+            let own = own_cred_state.borrow();
+            (
+                own.username.clone(),
+                own.password.visible_text(),
+                own.domain.clone(),
+                own.password.unreadable_blob().cloned(),
+            )
         } else {
             (
                 user_entry.text().trim().to_owned(),
                 pass_entry.text().to_string(),
                 domain_entry.text().trim().to_owned(),
+                own_cred_state.borrow().password.unreadable_blob().cloned(),
             )
         };
-        let encrypted_pw = if cred_pw_plain.is_empty() {
-            None
-        } else {
-            match encrypt_secret(&cek, &cred_pw_plain) {
+        let encrypted_pw = match password_save_plan(&cred_pw_plain, unreadable_pw.as_ref()) {
+            PasswordSavePlan::Clear => None,
+            PasswordSavePlan::Preserve(blob) => Some(blob),
+            PasswordSavePlan::Replace(plain) => match encrypt_secret(&cek, &plain) {
                 Ok(blob) => Some(blob),
                 Err(e) => {
                     err_lbl.set_text(&format!("Failed to encrypt password: {e}"));
                     return;
                 }
-            }
+            },
         };
 
         let res_inh = !is_root && res_inherit.is_active();
@@ -791,6 +1016,24 @@ pub fn show_settings_dialog<F, P>(
     win.present();
 }
 
+/// Dropdown index for a saved resize behavior. The order is deliberately stable: new in-place
+/// mode first, then explicit local scaling, then the separately labelled legacy reconnect.
+fn resize_behavior_index(behavior: ResizeBehavior) -> u32 {
+    match behavior {
+        ResizeBehavior::DynamicResize => 0,
+        ResizeBehavior::MaintainAspectRatio => 1,
+        ResizeBehavior::AutoReconnectNewAspectRatio => 2,
+    }
+}
+
+fn resize_behavior_from_index(index: u32) -> ResizeBehavior {
+    match index {
+        0 => ResizeBehavior::DynamicResize,
+        1 => ResizeBehavior::MaintainAspectRatio,
+        _ => ResizeBehavior::AutoReconnectNewAspectRatio,
+    }
+}
+
 fn make_tab_box() -> gtk4::Box {
     let bx = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     bx.set_margin_top(12);
@@ -829,6 +1072,62 @@ fn make_inherit_check(is_root: bool, inherit: bool) -> gtk4::CheckButton {
 pub(crate) mod tests {
     use super::*;
 
+    fn unreadable_blob() -> EncryptedBlob {
+        EncryptedBlob {
+            nonce_b64: "broken-nonce".to_owned(),
+            ciphertext_b64: "broken-ciphertext".to_owned(),
+        }
+    }
+
+    #[test]
+    fn blank_password_never_destroys_an_unreadable_saved_credential() {
+        let blob = unreadable_blob();
+        assert_eq!(
+            password_save_plan("", Some(&blob)),
+            PasswordSavePlan::Preserve(blob.clone()),
+            "an unrelated save must carry the damaged blob forward"
+        );
+        assert_eq!(
+            password_save_plan("replacement-secret", Some(&blob)),
+            PasswordSavePlan::Replace("replacement-secret".to_owned()),
+            "typing a replacement is a deliberate repair"
+        );
+        assert_eq!(
+            password_save_plan("", None),
+            PasswordSavePlan::Clear,
+            "an ordinary blank field still clears a readable credential"
+        );
+    }
+
+    #[test]
+    fn resize_dropdown_round_trips_all_modes_without_reinterpreting_saved_values() {
+        for behavior in [
+            ResizeBehavior::DynamicResize,
+            ResizeBehavior::MaintainAspectRatio,
+            ResizeBehavior::AutoReconnectNewAspectRatio,
+        ] {
+            assert_eq!(
+                resize_behavior_from_index(resize_behavior_index(behavior)),
+                behavior
+            );
+        }
+        assert_eq!(
+            resize_behavior_index(ResizeBehavior::DynamicResize),
+            0,
+            "new configurations default to in-place resize"
+        );
+        assert_eq!(
+            resize_behavior_index(ResizeBehavior::MaintainAspectRatio),
+            1,
+            "saved aspect-ratio preservation remains a distinct explicit choice"
+        );
+        assert_eq!(
+            resize_behavior_index(ResizeBehavior::AutoReconnectNewAspectRatio),
+            2,
+            "reconnect remains a separately labelled explicit choice"
+        );
+    }
+
     fn widgets_of<T: IsA<gtk4::Widget>>(root: &impl IsA<gtk4::Widget>) -> Vec<T> {
         let mut out = Vec::new();
         collect::<T>(root.as_ref(), &mut out);
@@ -863,6 +1162,70 @@ pub(crate) mod tests {
             parent_effective: EffectiveSettings::default(),
             cek: Cek::generate(),
         }
+    }
+
+    #[test]
+    fn save_keeps_saved_legacy_codec_until_an_explicit_choice() {
+        for saved in [
+            CodecPreference::Avc444Quality,
+            CodecPreference::Avc420Smooth,
+            CodecPreference::RemoteFxProgressive,
+        ] {
+            assert_eq!(
+                codec_preference_for_save(saved, None),
+                saved,
+                "unrelated edits do not rewrite the saved value"
+            );
+        }
+        assert_eq!(
+            codec_preference_for_save(
+                CodecPreference::Avc444Quality,
+                Some(CodecPreference::Uncompressed),
+            ),
+            CodecPreference::Uncompressed
+        );
+    }
+
+    #[test]
+    fn graphics_codec_choices_round_trip_and_match_supported_preferences() {
+        for choice in [CodecChoice::Automatic, CodecChoice::Uncompressed] {
+            assert_eq!(CodecChoice::from_dropdown(choice.index()), choice);
+            assert_eq!(
+                CodecChoice::from_preference(choice.preference()),
+                choice,
+                "the dropdown selection maps back through the saved preference"
+            );
+            assert!(choice.preference().is_supported());
+        }
+        assert_eq!(CODEC_CHOICE_LABELS.len(), 2);
+        for label in CODEC_CHOICE_LABELS {
+            assert!(label.contains("server decides"), "{label}");
+        }
+    }
+
+    #[test]
+    fn graphics_codec_note_describes_preferences_and_legacy_fallbacks() {
+        let automatic = codec_note_text(CodecPreference::Auto);
+        assert!(automatic.contains("Preference only"), "{automatic}");
+        assert!(automatic.contains("server chooses"), "{automatic}");
+        assert!(automatic.contains("RemoteFX"), "{automatic}");
+
+        let uncompressed = codec_note_text(CodecPreference::Uncompressed);
+        assert!(uncompressed.contains("uncompressed bitmap updates"), "{uncompressed}");
+
+        let avc444 = codec_note_text(CodecPreference::Avc444Quality);
+        assert!(avc444.contains("H.264 / AVC 444"), "{avc444}");
+        assert!(avc444.contains("not supported"), "{avc444}");
+        assert!(avc444.contains("uncompressed bitmap updates"), "{avc444}");
+        assert!(avc444.contains("kept unless"), "{avc444}");
+
+        let avc420 = codec_note_text(CodecPreference::Avc420Smooth);
+        assert!(avc420.contains("H.264 / AVC 420"), "{avc420}");
+        assert!(avc420.contains("RemoteFX codec"), "{avc420}");
+
+        let progressive = codec_note_text(CodecPreference::RemoteFxProgressive);
+        assert!(progressive.contains("RemoteFX Progressive"), "{progressive}");
+        assert!(progressive.contains("RemoteFX codec"), "{progressive}");
     }
 
     pub(crate) fn check_new_server_dialog_keeps_identity_fields_editable_and_accepts_the_dialog_as_is() {
@@ -915,6 +1278,73 @@ pub(crate) mod tests {
         assert!(saved.settings.experience.inherit);
         assert!(dialog.transient_for().is_some());
         assert!(!dialog.is_visible(), "saving closes the dialog");
+        parent.close();
+    }
+
+    pub(crate) fn check_unreadable_saved_password_is_reported_and_preserved() {
+        let parent = gtk4::Window::new();
+        let blob = unreadable_blob();
+        let mut settings = NodeSettings::default();
+        settings.credentials.inherit = false;
+        settings.credentials.value.username = "configured-user".to_owned();
+        settings.credentials.value.password = Some(blob.clone());
+        let input = SettingsDialogInput {
+            kind: NodeKind::Server,
+            creating: false,
+            display_name: "Damaged Credential".to_owned(),
+            server_identity: Some(ServerIdentity {
+                host: "rdp.invalid".to_owned(),
+                port: 3389,
+                display_name: "Damaged Credential".to_owned(),
+                show_ip_in_tree: false,
+            }),
+            profile_path_label: None,
+            profile_protection: None,
+            node_settings: settings,
+            parent_effective: EffectiveSettings::default(),
+            cek: Cek::generate(),
+        };
+        let result: Rc<RefCell<Option<SettingsSaveResult>>> = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&result);
+        show_settings_dialog(&parent, input, None::<fn()>, move |saved| {
+            *slot.borrow_mut() = Some(saved);
+        });
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let dialog = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk4::Window>().ok())
+            .find(|window| window.transient_for().as_ref() == Some(&parent))
+            .expect("settings dialog is shown");
+        let password_entry = widgets_of::<gtk4::PasswordEntry>(&dialog)
+            .into_iter()
+            .next()
+            .expect("password entry exists");
+        assert_eq!(
+            password_entry.text(),
+            "",
+            "the unreadable value is not shown as a blank editable password"
+        );
+        assert!(
+            widgets_of::<gtk4::Label>(&dialog)
+                .iter()
+                .any(|label| label.text().contains("could not be read")),
+            "the dialog explains the damaged credential instead of hiding it"
+        );
+
+        let save = widgets_of::<gtk4::Button>(&dialog)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some("Save"))
+            .expect("Save button");
+        save.emit_clicked();
+        while gtk4::glib::MainContext::default().iteration(false) {}
+
+        let saved = result.borrow_mut().take().expect("Save returns a result");
+        assert_eq!(
+            saved.settings.credentials.value.password,
+            Some(blob),
+            "an unrelated save preserves the damaged blob instead of clearing it"
+        );
         parent.close();
     }
 }

@@ -17,9 +17,6 @@ const BOX_OUTSET: f64 = 2.0;
 const BOX_NESTING_STEP: f64 = 6.0;
 /// Corner radius of a box.
 const BOX_RADIUS: f64 = 6.0;
-/// Boxes are painted solid: a translucent band made nested boxes read as muddy overlap.
-/// Legibility is handled by choosing the row text color from the box brightness instead.
-const BOX_ALPHA: f64 = 1.0;
 
 /// The tree paints its own background bands, so every layer above the canvas must be see-through.
 const TREE_VIEW_CSS: &str = "
@@ -33,11 +30,9 @@ const TREE_VIEW_CSS: &str = "
 .bandit-tree-view listview > row:hover {
     background-color: alpha(@theme_fg_color, 0.06);
 }
-.bandit-tree-view .box-dark label {
-    color: rgba(255, 255, 255, 0.94);
-}
-.bandit-tree-view .box-dark .caption {
-    color: rgba(255, 255, 255, 0.72);
+.bandit-tree-view .boxed-row .row-name,
+.bandit-tree-view .boxed-row .caption {
+    color: @theme_fg_color;
 }
 ";
 
@@ -369,8 +364,6 @@ pub struct TreeNodeData {
     pub dirty: bool,
     /// One entry per colored Group enclosing this row, outermost first.
     pub box_levels: Vec<BoxLevel>,
-    /// `true` when the innermost box is dark enough that row text must be light.
-    pub box_dark: bool,
     /// Nesting depth: the Profile is 0, its children 1, and so on.
     pub depth: usize,
     /// Enclosing Groups, outermost first. The guide line for a level belongs to one ancestor,
@@ -544,8 +537,7 @@ fn box_rects(bands: &[RowBand], width: f64) -> Vec<BoxRect> {
 /// Collect the visible rows and paint every box behind them.
 fn draw_group_boxes(
     cr: &gtk4::cairo::Context,
-    _canvas: &gtk4::DrawingArea,
-    _list_view: &gtk4::ListView,
+    foreground: &gdk::RGBA,
     scrolled: &gtk4::ScrolledWindow,
     colors: &RefCell<std::collections::HashMap<(Uuid, NodeId), BoxColor>>,
     rows: &RowRegistry,
@@ -575,21 +567,35 @@ fn draw_group_boxes(
         });
     }
     let colors = colors.borrow();
+    let fg = [foreground.red(), foreground.green(), foreground.blue()].map(f64::from);
+    let dark_theme = brightness(fg) > 0.5;
     for rect in box_rects(&bands, f64::from(width)) {
         if let Some(color) = colors.get(&rect.key) {
-            draw_box(cr, &rect, *color);
+            draw_box(cr, &rect, box_fill(*color, dark_theme));
         }
     }
 }
 
-/// Paint every box with a rounded tint, behind the row contents.
-fn draw_box(cr: &gtk4::cairo::Context, rect: &BoxRect, color: BoxColor) {
-    let [r, g, b] = [
-        f64::from(color.r) / 255.0,
-        f64::from(color.g) / 255.0,
-        f64::from(color.b) / 255.0,
-    ];
-    cr.set_source_rgba(r, g, b, BOX_ALPHA);
+fn brightness([r, g, b]: [f64; 3]) -> f64 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+fn box_fill(color: BoxColor, dark_theme: bool) -> [f64; 3] {
+    let rgb = [color.r, color.g, color.b].map(|channel| f64::from(channel) / 255.0);
+    let value = brightness(rgb);
+    // Keep matching swatches as-is; tint opposite-theme colors rather than changing saved RGB.
+    if dark_theme && value > 0.36 {
+        rgb.map(|channel| channel * (0.36 / value))
+    } else if !dark_theme && value < 0.72 {
+        rgb.map(|channel| 1.0 - (1.0 - channel) * (0.28 / (1.0 - value)))
+    } else {
+        rgb
+    }
+}
+
+/// Paint a solid rounded tint so nested boxes don't blend into their parents.
+fn draw_box(cr: &gtk4::cairo::Context, rect: &BoxRect, [r, g, b]: [f64; 3]) {
+    cr.set_source_rgb(r, g, b);
     let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
     let radius = BOX_RADIUS.min(w / 2.0).min(h / 2.0);
     // Square caps on the edges that are not really the box's ends: a half-scrolled box has
@@ -792,6 +798,7 @@ impl ServerTreeView {
                 dot.set_visible(false);
                 let icon = gtk4::Image::new();
                 let label = gtk4::Label::new(None);
+                label.add_css_class("row-name");
                 label.set_xalign(0.0);
                 label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 let status = gtk4::Label::new(None);
@@ -1001,9 +1008,10 @@ impl ServerTreeView {
                     (expander.downgrade(), hbox.downgrade(), data.clone()),
                 );
             }
-            match data.as_ref() {
-                Some(data) if data.box_dark => expander.add_css_class("box-dark"),
-                _ => expander.remove_css_class("box-dark"),
+            if data.as_ref().is_some_and(|data| !data.box_levels.is_empty()) {
+                expander.add_css_class("boxed-row");
+            } else {
+                expander.remove_css_class("boxed-row");
             }
             bind_row_widgets(&dot, &label, &status, &icon, data);
             if let Some(canvas) = canvas_for_paint.upgrade() {
@@ -1054,23 +1062,15 @@ impl ServerTreeView {
             Rc::new(RefCell::new(std::collections::HashMap::new()));
 
         {
-            let canvas_weak = canvas.downgrade();
-            let view_weak = list_view.downgrade();
             let scrolled_weak = scrolled.downgrade();
             let colors = Rc::clone(&box_colors);
             let registry = Rc::clone(&rows);
             canvas.set_draw_func(move |area, cr, width, height| {
-                let (Some(canvas), Some(list_view), Some(scrolled)) = (
-                    canvas_weak.upgrade(),
-                    view_weak.upgrade(),
-                    scrolled_weak.upgrade(),
-                ) else {
+                let Some(scrolled) = scrolled_weak.upgrade() else {
                     return;
                 };
-                draw_group_boxes(
-                    cr, &canvas, &list_view, &scrolled, &colors, &registry, width, height,
-                );
                 let fg = area.color();
+                draw_group_boxes(cr, &fg, &scrolled, &colors, &registry, width, height);
                 draw_tree_guides(
                     cr,
                     &scrolled,
@@ -1292,7 +1292,6 @@ impl ServerTreeView {
                     dirty: profile.dirty,
                     ancestors: Vec::new(),
                     box_levels: Vec::new(),
-                    box_dark: false,
                     depth: 0,
                     group_position: None,
                 },
@@ -1336,13 +1335,6 @@ fn last_rendered_descendant(group: &GroupNode) -> NodeId {
     group.id
 }
 
-/// Whether text on this box color needs to be light.
-fn box_is_dark(color: BoxColor) -> bool {
-    let luminance =
-        0.299 * f64::from(color.r) + 0.587 * f64::from(color.g) + 0.114 * f64::from(color.b);
-    luminance < 140.0
-}
-
 /// The boxes drawn through one row, outermost first.
 ///
 /// `chain` holds one entry per enclosing colored Group: its id, its color and the id of the
@@ -1381,8 +1373,6 @@ fn build_group_node(
         chain_here.push((group.id, color, last_rendered_descendant(group)));
     }
     let box_levels = levels_for(profile_id, &chain_here, group.id);
-    let box_dark = group.box_color.is_some_and(box_is_dark)
-        || (group.box_color.is_none() && chain.last().is_some_and(|(_, c, _)| box_is_dark(*c)));
     let children = gio::ListStore::new::<TreeNodeObject>();
     for (index, sub) in group.groups.iter().enumerate() {
         children.append(&build_group_node(
@@ -1417,7 +1407,6 @@ fn build_group_node(
             connected: false,
             dirty: false,
             box_levels,
-            box_dark,
             depth,
             ancestors: parents.to_vec(),
             group_position: Some((index, sibling_count)),
@@ -1452,7 +1441,6 @@ fn build_server_node(
             connected,
             dirty: false,
             box_levels: levels_for(profile_id, chain, srv.id),
-            box_dark: chain.last().is_some_and(|(_, color, _)| box_is_dark(*color)),
             depth,
             ancestors: parents.to_vec(),
             group_position: None,
@@ -1476,7 +1464,6 @@ pub(crate) mod presentation_tests {
             connected,
             dirty,
             box_levels: Vec::new(),
-            box_dark: false,
             depth: 1,
             ancestors: Vec::new(),
             group_position: None,
@@ -2195,6 +2182,56 @@ pub(crate) mod presentation_tests {
                 .unwrap_or_else(|| panic!("missing guide for {name}"));
             assert_eq!(*guide_x, arrow_x, "dots must align with {name}'s arrow");
         }
+    }
+
+    #[test]
+    fn box_fill_adapts_a_saved_swatch_to_either_theme() {
+        let dark = BoxColor::new(0x4c, 0x44, 0x63);
+        let pale = BoxColor::new(0xc9, 0xc0, 0xde);
+        let rgb = |color: BoxColor| [color.r, color.g, color.b].map(|c| f64::from(c) / 255.0);
+        assert_eq!(box_fill(dark, true), rgb(dark));
+        assert_eq!(box_fill(pale, false), rgb(pale));
+        assert!(brightness(box_fill(dark, false)) >= 0.71);
+        assert!(brightness(box_fill(pale, true)) <= 0.37);
+    }
+
+    pub(crate) fn check_boxed_server_colors_follow_theme() {
+        let settings = gtk4::Settings::default().unwrap();
+        let previous_theme = settings.gtk_theme_name();
+        settings.set_gtk_theme_name(Some("Adwaita-dark"));
+        let tree = ServerTreeView::new();
+        let mut server = data(NodeKind::Server, "Boxed Server", "", true, false);
+        server.box_levels.push(BoxLevel {
+            profile_id: Uuid::nil(),
+            group_id: Uuid::new_v4(),
+            top: true,
+            bottom: true,
+        });
+        tree.root_store.append(&TreeNodeObject::new(server, None));
+        tree.selection.set_selected(0);
+        let window = gtk4::Window::new();
+        window.set_child(Some(tree.widget()));
+        window.present();
+        while glib::MainContext::default().iteration(false) {}
+
+        let label = find_label(tree.widget(), "Boxed Server").expect("boxed Server label");
+        let mut dots = Vec::new();
+        collect_status_dots(tree.widget(), &mut dots);
+        let dot = dots.iter().find(|dot| dot.opacity() > 0.5).expect("connected dot");
+        let foreground = |color: gdk::RGBA| {
+            brightness([color.red(), color.green(), color.blue()].map(f64::from))
+        };
+        let green = |color: gdk::RGBA| color.green() > color.red() && color.green() > color.blue();
+        assert!(foreground(label.color()) > 0.5);
+        assert!(green(dot.color()), "boxed dot remains green in dark mode");
+
+        settings.set_gtk_theme_name(Some("Adwaita"));
+        repaint_all_trees();
+        while glib::MainContext::default().iteration(false) {}
+        assert!(foreground(label.color()) < 0.5, "existing boxed label switches to dark text");
+        assert!(green(dot.color()), "boxed dot remains green in light mode");
+        window.close();
+        settings.set_gtk_theme_name(previous_theme.as_deref());
     }
 
     pub(crate) fn check_colored_group_boxes_paint_every_row_they_cover() {

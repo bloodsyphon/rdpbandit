@@ -7,7 +7,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use ironrdp::input::{MousePosition, Operation};
 
-use crate::model::{KeyboardPassthrough, NodeId};
+use crate::model::{KeyboardPassthrough, NodeId, normalize_rdp_dimensions};
 use crate::rdp::input::{gtk_button_to_rdp, gtk_keycode_to_scancode, scroll_operations};
 use crate::rdp::{FrameBuffer, PointerShape, SessionStatus};
 
@@ -182,8 +182,9 @@ impl RdpPaneWidget {
                 if w < 200 || h < 200 {
                     return;
                 }
-                let uw = w.min(8192) as u16;
-                let uh = h.min(8192) as u16;
+                // Normalize once here so odd-width drags and min/max clamping do not produce
+                // redundant Display Control requests for sizes the protocol would round anyway.
+                let (uw, uh) = normalize_rdp_dimensions(w.min(8192) as u16, h.min(8192) as u16);
                 let prev = pane_size.replace((uw, uh));
                 if prev == (uw, uh) || !session_active.get() {
                     return;
@@ -289,7 +290,7 @@ impl RdpCanvas {
         let w = self.stack.width();
         let h = self.stack.height();
         if w >= 200 && h >= 200 {
-            (w.min(8192) as u16, h.min(8192) as u16)
+            normalize_rdp_dimensions(w.min(8192) as u16, h.min(8192) as u16)
         } else {
             self.pane_size.get()
         }

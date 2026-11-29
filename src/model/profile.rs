@@ -1,8 +1,10 @@
+use std::fmt;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::settings::{NodeSettings, ServerIdentity};
+use super::settings::{EncryptedBlob, NodeSettings, ServerIdentity};
 
 pub type NodeId = Uuid;
 
@@ -22,6 +24,36 @@ pub struct TrustedCert {
     pub sha256_fingerprint: String,
     pub subject: String,
     pub trusted_at_utc: String,
+}
+
+/// Location of a stored credential inside a Profile, in terms safe to show to a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialLocation {
+    Profile { name: String },
+    Group { path: String },
+    Server { display_name: String, host: String },
+}
+
+impl fmt::Display for CredentialLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Profile { name } => write!(f, "Profile \"{name}\""),
+            Self::Group { path } => write!(f, "Group \"{path}\""),
+            Self::Server { display_name, host } if display_name == host => {
+                write!(f, "Server \"{host}\"")
+            }
+            Self::Server { display_name, host } => {
+                write!(f, "Server \"{display_name}\" ({host})")
+            }
+        }
+    }
+}
+
+/// A credential blob stored at one node, with enough identity to report where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCredential<'a> {
+    pub location: CredentialLocation,
+    pub password: &'a EncryptedBlob,
 }
 
 /// Result of an attempt to reparent a node inside the profile tree.
@@ -69,8 +101,8 @@ impl ServerNode {
 /// Color of the box drawn behind a Group and its contents.
 ///
 /// Stored as plain channels rather than a palette index: the color comes from a real color
-/// picker, so it can be anything. It is saved in the profile as `{r, g, b}` and filled solid;
-/// row text flips to white on dark picks so the label stays legible.
+/// picker, so it can be anything. It is saved in the profile as `{r, g, b}`; the tree
+/// adjusts the displayed fill as needed for contrast without changing these channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxColor {
     pub r: u8,
@@ -168,6 +200,52 @@ impl ProfilePayload {
         for server in &mut self.servers {
             server.settings.canonicalize();
         }
+    }
+
+    /// Every stored password blob anywhere in the Profile, including inactive overrides.
+    ///
+    /// This deliberately ignores `inherit` flags: a damaged blob that no Server currently uses
+    /// is still part of the file and must be detected before the Profile is admitted.
+    #[must_use]
+    pub fn stored_credentials(&self) -> Vec<StoredCredential<'_>> {
+        let mut out = Vec::new();
+        if let Some(password) = &self.settings.credentials.value.password {
+            out.push(StoredCredential {
+                location: CredentialLocation::Profile {
+                    name: self.name.clone(),
+                },
+                password,
+            });
+        }
+        for group in &self.groups {
+            collect_group_credentials(group, "", &mut out);
+        }
+        for server in &self.servers {
+            push_server_credential(server, &mut out);
+        }
+        out
+    }
+
+    /// Which node supplied the effective credential for a Server.
+    ///
+    /// The root Profile is always the base, matching `resolve_effective_settings`; the last
+    /// ancestor with `inherit == false` wins.
+    #[must_use]
+    pub fn credential_location_for_server(&self, id: NodeId) -> Option<CredentialLocation> {
+        let base = CredentialLocation::Profile {
+            name: self.name.clone(),
+        };
+        for server in &self.servers {
+            if server.id == id {
+                return Some(server_credential_location(server, base));
+            }
+        }
+        for group in &self.groups {
+            if let Some(location) = credential_location_in_group(group, id, "", &base) {
+                return Some(location);
+            }
+        }
+        None
     }
 
     /// Find a server by ID along with its ancestor settings chain `[profile, ..., server]`.
@@ -600,14 +678,34 @@ impl ProfilePayload {
     /// Check whether `(host, port, sha256_fingerprint)` is stored in the profile trust list.
     #[must_use]
     pub fn is_certificate_trusted(&self, host: &str, port: u16, sha256_fingerprint: &str) -> bool {
-        self.trusted_certs.iter().any(|c| {
-            c.host.eq_ignore_ascii_case(host)
-                && c.port == port
-                && c.sha256_fingerprint.eq_ignore_ascii_case(sha256_fingerprint)
-        })
+        self.trusted_certs
+            .iter()
+            .any(|c| trusted_cert_matches(c, host, port, sha256_fingerprint))
+    }
+
+    /// Remove exactly one trust record, returning whether anything was removed.
+    pub fn remove_trusted_certificate(
+        &mut self,
+        host: &str,
+        port: u16,
+        sha256_fingerprint: &str,
+    ) -> bool {
+        let before = self.trusted_certs.len();
+        self.trusted_certs
+            .retain(|c| !trusted_cert_matches(c, host, port, sha256_fingerprint));
+        before != self.trusted_certs.len()
+    }
+
+    /// Persist a trusted certificate record exactly as supplied, keeping its timestamp.
+    pub fn trust_certificate_record(&mut self, cert: TrustedCert) {
+        if self.is_certificate_trusted(&cert.host, cert.port, &cert.sha256_fingerprint) {
+            return;
+        }
+        self.trusted_certs.push(cert);
     }
 
     /// Persist a trusted certificate fingerprint inside the portable profile payload.
+    #[allow(dead_code)] // convenience for callers without an event record; tests use it
     pub fn trust_certificate(
         &mut self,
         host: impl Into<String>,
@@ -615,19 +713,100 @@ impl ProfilePayload {
         sha256_fingerprint: impl Into<String>,
         subject: impl Into<String>,
     ) {
-        let host = host.into();
-        let fp = sha256_fingerprint.into();
-        if self.is_certificate_trusted(&host, port, &fp) {
-            return;
-        }
-        self.trusted_certs.push(TrustedCert {
-            host,
+        self.trust_certificate_record(TrustedCert {
+            host: host.into(),
             port,
-            sha256_fingerprint: fp,
+            sha256_fingerprint: sha256_fingerprint.into(),
             subject: subject.into(),
             trusted_at_utc: Utc::now().to_rfc3339(),
         });
     }
+}
+
+fn trusted_cert_matches(cert: &TrustedCert, host: &str, port: u16, fingerprint: &str) -> bool {
+    cert.host.eq_ignore_ascii_case(host)
+        && cert.port == port
+        && cert.sha256_fingerprint.eq_ignore_ascii_case(fingerprint)
+}
+
+fn push_server_credential<'a>(server: &'a ServerNode, out: &mut Vec<StoredCredential<'a>>) {
+    if let Some(password) = &server.settings.credentials.value.password {
+        out.push(StoredCredential {
+            location: CredentialLocation::Server {
+                display_name: server.server.display_name.clone(),
+                host: server.server.host.clone(),
+            },
+            password,
+        });
+    }
+}
+
+fn collect_group_credentials<'a>(
+    group: &'a GroupNode,
+    prefix: &str,
+    out: &mut Vec<StoredCredential<'a>>,
+) {
+    let path = if prefix.is_empty() {
+        group.name.clone()
+    } else {
+        format!("{prefix} / {}", group.name)
+    };
+    if let Some(password) = &group.settings.credentials.value.password {
+        out.push(StoredCredential {
+            location: CredentialLocation::Group { path: path.clone() },
+            password,
+        });
+    }
+    for sub in &group.groups {
+        collect_group_credentials(sub, &path, out);
+    }
+    for server in &group.servers {
+        push_server_credential(server, out);
+    }
+}
+
+fn server_credential_location(
+    server: &ServerNode,
+    inherited: CredentialLocation,
+) -> CredentialLocation {
+    if server.settings.credentials.inherit {
+        inherited
+    } else {
+        CredentialLocation::Server {
+            display_name: server.server.display_name.clone(),
+            host: server.server.host.clone(),
+        }
+    }
+}
+
+fn credential_location_in_group(
+    group: &GroupNode,
+    id: NodeId,
+    prefix: &str,
+    inherited: &CredentialLocation,
+) -> Option<CredentialLocation> {
+    let path = if prefix.is_empty() {
+        group.name.clone()
+    } else {
+        format!("{prefix} / {}", group.name)
+    };
+    let own = CredentialLocation::Group { path: path.clone() };
+    let for_children = if group.settings.credentials.inherit {
+        inherited.clone()
+    } else {
+        own
+    };
+    for server in &group.servers {
+        if server.id == id {
+            return Some(server_credential_location(server, for_children));
+        }
+    }
+    for sub in &group.groups {
+        if let Some(location) = credential_location_in_group(sub, id, &path, &for_children) {
+            return Some(location);
+        }
+    }
+    None
 }
 
 fn find_server_in_group<'a>(
@@ -1206,5 +1385,91 @@ mod tests {
             "a group and its descendants are not offered as drop targets"
         );
         assert!(profile.group_choices(Some(inner_id)).len() == 1);
+    }
+
+    fn blob(label: &str) -> EncryptedBlob {
+        EncryptedBlob {
+            nonce_b64: format!("nonce-{label}"),
+            ciphertext_b64: format!("cipher-{label}"),
+        }
+    }
+
+    #[test]
+    fn stored_credentials_report_every_inactive_override_and_effective_source() {
+        let mut payload = ProfilePayload::new("Lab");
+        payload.settings.credentials.value.password = Some(blob("root"));
+
+        let mut group = GroupNode::new("Prod");
+        group.settings.credentials.inherit = true;
+        group.settings.credentials.value.password = Some(blob("group"));
+        let mut nested = GroupNode::new("Nested");
+        nested.settings.credentials.value.password = Some(blob("nested"));
+        let mut server = ServerNode::new("Web01", "10.0.0.10", 3389);
+        let server_id = server.id;
+        server.settings.credentials.inherit = true;
+        server.settings.credentials.value.password = Some(blob("server"));
+        group.groups.push(nested);
+        group.servers.push(server);
+        payload.groups.push(group);
+
+        let locations: Vec<CredentialLocation> = payload
+            .stored_credentials()
+            .into_iter()
+            .map(|stored| stored.location)
+            .collect();
+        assert_eq!(
+            locations,
+            vec![
+                CredentialLocation::Profile {
+                    name: "Lab".to_owned()
+                },
+                CredentialLocation::Group {
+                    path: "Prod".to_owned()
+                },
+                CredentialLocation::Group {
+                    path: "Prod / Nested".to_owned()
+                },
+                CredentialLocation::Server {
+                    display_name: "Web01".to_owned(),
+                    host: "10.0.0.10".to_owned(),
+                },
+            ],
+            "inactive overrides are still stored credentials"
+        );
+
+        assert_eq!(
+            payload.credential_location_for_server(server_id),
+            Some(CredentialLocation::Profile {
+                name: "Lab".to_owned()
+            }),
+            "an inheriting Server takes the root credential"
+        );
+        payload.groups[0].settings.credentials.inherit = false;
+        assert_eq!(
+            payload.credential_location_for_server(server_id),
+            Some(CredentialLocation::Group {
+                path: "Prod".to_owned()
+            })
+        );
+        payload.groups[0].servers[0].settings.credentials.inherit = false;
+        assert_eq!(
+            payload.credential_location_for_server(server_id),
+            Some(CredentialLocation::Server {
+                display_name: "Web01".to_owned(),
+                host: "10.0.0.10".to_owned()
+            })
+        );
+        assert_eq!(payload.credential_location_for_server(NodeId::new_v4()), None);
+    }
+
+    #[test]
+    fn only_the_matching_trust_record_is_removed() {
+        let mut payload = ProfilePayload::new("Lab");
+        payload.trust_certificate("host.example", 3389, "AA:BB", "CN=one");
+        payload.trust_certificate("host.example", 3390, "AA:BB", "CN=two");
+        assert!(payload.remove_trusted_certificate("HOST.example", 3389, "aa:bb"));
+        assert!(!payload.is_certificate_trusted("host.example", 3389, "AA:BB"));
+        assert!(payload.is_certificate_trusted("host.example", 3390, "AA:BB"));
+        assert!(!payload.remove_trusted_certificate("host.example", 3389, "AA:BB"));
     }
 }

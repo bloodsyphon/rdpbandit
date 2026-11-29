@@ -29,8 +29,10 @@ mod gtk_suite {
         crate::ui::tree_view::presentation_tests::check_display_backed_tree_rows_bind_and_rebind();
         crate::ui::tree_view::presentation_tests::check_rows_carry_drag_and_drop_controllers();
         crate::ui::tree_view::presentation_tests::check_colored_group_boxes_paint_every_row_they_cover();
+        crate::ui::tree_view::presentation_tests::check_boxed_server_colors_follow_theme();
         crate::ui::tree_view::presentation_tests::check_guide_columns_sit_under_the_expand_arrows();
         crate::ui::settings_dialog::tests::check_new_server_dialog_keeps_identity_fields_editable_and_accepts_the_dialog_as_is();
+        crate::ui::settings_dialog::tests::check_unreadable_saved_password_is_reported_and_preserved();
         crate::ui::app_window::lifecycle_adapter_tests::check_about_action_tracks_close_and_parent_shutdown();
         crate::ui::app_window::lifecycle_adapter_tests::check_production_close_adapter_reconciles_active_and_background_profiles();
         crate::ui::app_window::lifecycle_adapter_tests::check_divider_narrowing_keeps_tree_rows_anchored_left();

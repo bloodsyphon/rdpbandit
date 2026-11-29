@@ -70,6 +70,7 @@ pub fn set_dark(dark: bool) {
         } else {
             session_theme.as_deref()
         });
+        super::tree_view::repaint_all_trees();
     }
 }
 

@@ -110,6 +110,20 @@ pub struct ProfileProtectionInput {
     pub password: Option<String>,
 }
 
+fn protection_mode_choices(initial_mode: ProtectionMode, creating: bool) -> &'static [ProtectionMode] {
+    use ProtectionMode::{PromptOnOpen, RememberLocalKey, SessionCache, Unprotected};
+
+    // Hide the app-lifetime cache for new selections: it only avoids prompts when
+    // reopening a closed profile within the same run, which adds a confusing third
+    // protected choice. Keep it selectable when already in use so editing a legacy
+    // profile doesn't silently move it to another mode.
+    if !creating && initial_mode == SessionCache {
+        &[PromptOnOpen, RememberLocalKey, SessionCache, Unprotected]
+    } else {
+        &[PromptOnOpen, RememberLocalKey, Unprotected]
+    }
+}
+
 /// Prompt user for profile name, protection mode, and optional master password.
 pub fn show_profile_protection_dialog<F>(
     parent: &impl IsA<gtk4::Window>,
@@ -148,12 +162,7 @@ pub fn show_profile_protection_dialog<F>(
     mode_lbl.set_xalign(0.0);
     vbox.append(&mode_lbl);
 
-    let modes = [
-        ProtectionMode::PromptOnOpen,
-        ProtectionMode::RememberLocalKey,
-        ProtectionMode::SessionCache,
-        ProtectionMode::Unprotected,
-    ];
+    let modes = protection_mode_choices(initial_mode, show_name_field);
     let labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
     let mode_dropdown = gtk4::DropDown::from_strings(&labels);
     let init_idx = modes
@@ -203,7 +212,7 @@ pub fn show_profile_protection_dialog<F>(
                     "Encrypted with master password and portable across machines. Saves a local 0600 key file on this PC so you aren't prompted every time (no Linux keyring used).",
                 ),
                 ProtectionMode::SessionCache => info_label.set_text(
-                    "Encrypted with master password. Keeps the unlocked key in memory until closed.",
+                    "Legacy mode. Keeps the unlocked key in memory until the app exits, even if you close and reopen this profile.",
                 ),
                 ProtectionMode::Unprotected => info_label.set_text(
                     "Note: Outer file is unencrypted. Stored RDP passwords remain individually obfuscated, which prevents casual reading but does not protect against someone with the file.",
@@ -350,11 +359,17 @@ pub fn show_password_prompt_dialog<F>(
 }
 
 /// Modal prompt for untrusted / self-signed server TLS certificates.
+///
+/// Returns the dialog window so the caller can dismiss it when the connection attempt is
+/// cancelled. Dismissing the prompt without choosing a certificate cancels the attempt (the
+/// `on_cancel` callback) as well as answering `Reject`, so the connection reaches
+/// Disconnected instead of reporting a TLS error.
 pub fn show_cert_prompt_dialog(
     parent: &impl IsA<gtk4::Window>,
     cert: &CertInfo,
     responder: oneshot::Sender<CertDecision>,
-) {
+    on_cancel: impl Fn() + 'static,
+) -> gtk4::Window {
     let win = gtk4::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -415,10 +430,13 @@ pub fn show_cert_prompt_dialog(
     win.set_child(Some(&vbox));
 
     let resp_slot = Rc::new(std::cell::RefCell::new(Some(responder)));
+    let on_cancel: Rc<dyn Fn()> = Rc::new(on_cancel);
 
     let r1 = Rc::clone(&resp_slot);
+    let c1 = Rc::clone(&on_cancel);
     let w1 = win.clone();
     reject_btn.connect_clicked(move |_| {
+        c1();
         if let Some(tx) = r1.borrow_mut().take() {
             let _ = tx.send(CertDecision::Reject);
         }
@@ -444,14 +462,19 @@ pub fn show_cert_prompt_dialog(
     });
 
     let r_close = Rc::clone(&resp_slot);
+    let c_close = Rc::clone(&on_cancel);
     win.connect_close_request(move |_| {
         if let Some(tx) = r_close.borrow_mut().take() {
+            // Closed without an explicit trust decision: cancel the attempt so it reaches
+            // Disconnected instead of turning a dismissed prompt into a TLS error.
+            c_close();
             let _ = tx.send(CertDecision::Reject);
         }
         glib::Propagation::Proceed
     });
 
     win.present();
+    win
 }
 
 /// Quick dialog to add a new group folder.
@@ -1176,6 +1199,22 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn session_cache_is_only_offered_when_editing_a_profile_already_using_it() {
+        use ProtectionMode::{PromptOnOpen, RememberLocalKey, SessionCache, Unprotected};
+        let regular = [PromptOnOpen, RememberLocalKey, Unprotected];
+        for mode in [PromptOnOpen, RememberLocalKey, SessionCache, Unprotected] {
+            assert_eq!(protection_mode_choices(mode, true), &regular);
+        }
+        for mode in regular {
+            assert_eq!(protection_mode_choices(mode, false), &regular);
+        }
+        assert_eq!(
+            protection_mode_choices(SessionCache, false),
+            &[PromptOnOpen, RememberLocalKey, SessionCache, Unprotected],
+        );
+    }
 
     fn collect_choice_buttons(widget: &gtk4::Widget, out: &mut Vec<(gtk4::Button, String)>) {
         if let Some(btn) = widget.downcast_ref::<gtk4::Button>()

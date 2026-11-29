@@ -23,15 +23,15 @@ Organize servers into groups, keep several RDP sessions open at once, and switch
 
 ## Features
 
-- **Hierarchical server tree** — profiles, nested groups, and servers in a collapsible tree, with multiple profiles open side by side.
+- **Hierarchical server tree** — collapsible profiles and nested groups, with optional colored group boxes and a green dot for connected servers.
 - **Persistent multi-session switching** — switching servers in the tree does not tear down existing sessions.
 - **Settings inheritance** — every setting can be set at profile, group, or server level, with a per-tab "inherit from parent" toggle.
-- **Display handling** — match-the-pane sizing with dynamic resize, standard resolution presets, or an arbitrary custom resolution.
-- **Experience presets** — LAN / Broadband / Low-speed presets over color depth, performance flags, and RemoteFX / EGFX codec preference.
+- **Remote desktop size** — Resize the remote desktop to fit the window without reconnecting. If the server doesn't support resizing, Bandit scales the image instead. Choose a preset or custom resolution to keep the desktop size fixed.
+- **Experience presets** — LAN, Broadband, and Low-speed presets, with controls for color depth, performance flags, and RemoteFX advertisement.
 - **Portable profiles** — a single self-contained `.rdpprof` file holds the tree, settings, credentials, and certificate trust decisions. No OS keyring, so profiles move between machines freely.
-- **Envelope encryption** — a random 256-bit credential key encrypts each password individually with AES-256-GCM; a master password (Argon2id) wraps that key. Optional local key file or in-memory session cache to avoid repeated prompts. Unprotected mode still encrypts passwords, and the UI says plainly that it is obfuscation rather than protection.
-- **Certificate trust prompts** — self-signed and untrusted server certificates are inspected before credentials are sent, with trust-for-this-session, trust-forever, or reject.
-- **Redirection** — audio, clipboard, drives, printers, and ports, as supported by IronRDP. Smart cards and port redirection are not supported.
+- **Saved password protection** — Password-protected profiles encrypt saved RDP passwords, and an optional local key file avoids repeated prompts. In Unprotected mode, passwords are only obscured: the profile contains the key, so anyone with a copy of the file can recover them.
+- **Certificate trust prompts** — self-signed and untrusted server certificates are inspected before credentials are sent, with options to trust once, trust permanently, or reject. Permanent trust is saved without committing unrelated profile edits.
+- **Redirection** — audio, clipboard, shared folders, and print-to-file. Clipboard sharing is limited to the active session. Smart card and port redirection are not supported.
 
 ## How this was built
 
@@ -44,7 +44,7 @@ was to decide what to build, run it, and describe what was wrong.
 
 - Linux with GTK 4.14 or newer
 - Rust 1.85+ (edition 2024)
-- System build dependencies for GTK4 (`libgtk-4-dev` on Debian/Ubuntu, `gtk4-devel` on Fedora)
+- GTK4 and ALSA development libraries (`libgtk-4-dev` and `libasound2-dev` on Debian/Ubuntu; `gtk4-devel` and `alsa-lib-devel` on Fedora)
 
 ## Build and run
 
@@ -59,7 +59,7 @@ To build a `.deb`, see [the packaging instructions](packaging/README.md).
 
 ## Profile format
 
-Profiles are JSON documents with a `format_version` header. The format is versioned old-to-new: newer releases open supported older profiles, and a file is only rewritten on an explicit Save. See [docs/profile-format.md](docs/profile-format.md) for the read pipeline, migration rules, and how to evolve the schema.
+Profiles are JSON documents with a `format_version` header. Newer releases can open supported older profiles without rewriting them on open. See [docs/profile-format.md](docs/profile-format.md) for format and migration details.
 
 ## Status
 

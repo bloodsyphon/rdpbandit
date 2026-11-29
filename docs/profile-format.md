@@ -19,6 +19,21 @@ Compatibility is **old-to-new**: newer releases open supported older profiles, f
 3. If the field replaces or refines an older field (like `DisplayData::resize_behavior` replacing `dynamic_resize`), keep the old field readable and normalize it in `canonicalize()` so Save writes the canonical form.
 4. Update the synthetic v1 compatibility tests in `src/crypto/file_format.rs` to assert the new field receives its documented default when absent in the frozen v1 fixture and survives Save/reopen.
 
+### Resize behavior compatibility
+
+Newly created Match Pane Size configurations store `resize_behavior: "DynamicResize"`, which asks the server to resize the existing session over RDP Display Control. The legacy `dynamic_resize` boolean remains readable as the wire flag for the separate explicit reconnect behavior:
+
+| Saved data | Resolved behavior |
+| --- | --- |
+| `resize_behavior: "DynamicResize"` | In-place resize; scale locally if the server cannot resize |
+| `resize_behavior: "MaintainAspectRatio"` | Keep the saved resolution and scale locally |
+| `resize_behavior: "AutoReconnectNewAspectRatio"` | Explicit legacy reconnect at the new pane size |
+| only `dynamic_resize: true` | `AutoReconnectNewAspectRatio` |
+| only `dynamic_resize: false` | `MaintainAspectRatio` |
+| neither resize field | `DynamicResize` for Match Pane Size |
+
+`canonicalize()` writes `dynamic_resize: true` only for the explicit reconnect behavior. The new in-place mode writes `dynamic_resize: false`, so an older build that only understands the legacy flag falls back to local scaling rather than reconnecting. Explicit saved aspect-ratio preservation, fixed presets, and custom dimensions are never reinterpreted as Match Pane Size.
+
 ### Making a breaking structural change (version bump required)
 
 1. Bump `CURRENT_FORMAT_VERSION` in `src/crypto/file_format.rs` while keeping `MIN_SUPPORTED_FORMAT_VERSION` at the oldest supported version.

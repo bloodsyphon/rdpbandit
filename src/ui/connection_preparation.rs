@@ -1,7 +1,9 @@
 use zeroize::Zeroizing;
 
 use crate::crypto::{OpenProfile, decrypt_secret, encrypt_secret};
-use crate::model::{EffectiveSettings, NodeId, ResizeBehavior, ServerNode};
+use crate::model::{
+    CredentialLocation, EffectiveSettings, NodeId, ResizePolicy, ServerNode,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparationError {
@@ -13,6 +15,45 @@ pub enum PreparationError {
         host: String,
         initial_domain: String,
     },
+    /// The effective password blob exists but cannot be read with the Profile key.
+    UnreadableCredential {
+        profile_id: uuid::Uuid,
+        profile_name: String,
+        location: CredentialLocation,
+    },
+}
+
+impl PreparationError {
+    /// A safe operator-facing explanation; never includes password text or key material.
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::MissingServer => {
+                "The selected Server is no longer in an open Profile.".to_owned()
+            }
+            Self::EmptyHost => {
+                "Server IP address / FQDN is empty. Edit Server Settings first.".to_owned()
+            }
+            Self::NeedsCredentials { .. } => {
+                "Credentials are required before connecting.".to_owned()
+            }
+            Self::UnreadableCredential {
+                profile_name,
+                location,
+                ..
+            } => {
+                let source = match location {
+                    CredentialLocation::Profile { .. } => {
+                        format!("Profile “{profile_name}”")
+                    }
+                    _ => format!("{location} in Profile “{profile_name}”"),
+                };
+                format!(
+                    "The saved password for {source} could not be read.\n\nReplace that saved credential in Settings before connecting. The damaged value was left unchanged."
+                )
+            }
+        }
+    }
 }
 
 pub fn resolve_server<'a>(
@@ -33,11 +74,17 @@ pub fn resolve_server<'a>(
     })
 }
 
+/// Resolved pane-resize action for `server_id` (fixed presets/custom sizes are local-only).
+pub fn resize_policy(profiles: &[OpenProfile], server_id: NodeId) -> ResizePolicy {
+    resolve_server(profiles, server_id)
+        .map_or(ResizePolicy::Fixed, |(_, _, settings)| {
+            settings.display.resize_policy()
+        })
+}
+
+/// Whether a pane-size change should be forwarded to the running session.
 pub fn resize_enabled(profiles: &[OpenProfile], server_id: NodeId) -> bool {
-    resolve_server(profiles, server_id).is_some_and(|(_, _, settings)| {
-        settings.display.effective_resize_behavior()
-            == ResizeBehavior::AutoReconnectNewAspectRatio
-    })
+    resize_policy(profiles, server_id).resizes_remote()
 }
 
 pub fn prepare_launch(
@@ -68,15 +115,26 @@ pub fn prepare_launch(
                 initial_domain: settings.credentials.domain.clone(),
             });
         }
-        settings
-            .credentials
-            .password
-            .as_ref()
-            .map(|blob| {
-                decrypt_secret(&profile.cek, blob)
-                    .unwrap_or_else(|_| Zeroizing::new(String::new()))
-            })
-            .unwrap_or_else(|| Zeroizing::new(String::new()))
+        match settings.credentials.password.as_ref() {
+            Some(blob) => decrypt_secret(&profile.cek, blob).map_err(|error| {
+                tracing::warn!(
+                    error = %error,
+                    profile = %profile.payload.name,
+                    "effective stored credential could not be decrypted"
+                );
+                PreparationError::UnreadableCredential {
+                    profile_id: profile.profile_id,
+                    profile_name: profile.payload.name.clone(),
+                    location: profile
+                        .payload
+                        .credential_location_for_server(server_id)
+                        .unwrap_or_else(|| CredentialLocation::Profile {
+                            name: profile.payload.name.clone(),
+                        }),
+                }
+            })?,
+            None => Zeroizing::new(String::new()),
+        }
     };
     let (initial_width, initial_height) = settings
         .display
@@ -135,7 +193,7 @@ mod tests {
     use crate::crypto::file_format::{
         open_profile_with_password_and_keys_dir, save_profile_with_keys_dir,
     };
-    use crate::model::{GroupNode, NodeSettings, ResolutionMode};
+    use crate::model::{GroupNode, NodeSettings, ResizeBehavior, ResolutionMode};
 
     fn profile_with_nested_server(host: &str) -> (OpenProfile, NodeId, NodeId) {
         let mut profile = OpenProfile::create_new("synthetic", ProtectionMode::Unprotected, None).unwrap();
@@ -190,7 +248,8 @@ mod tests {
         assert_eq!(&*launch.decrypted_password, "configured-secret");
         assert_eq!(launch.trusted_fingerprints, ["match"]);
         assert_eq!((launch.initial_width, launch.initial_height), (800, 601));
-        assert!(!resize_enabled(&[profile.clone()], id));
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::InPlace);
+        assert!(resize_enabled(&[profile.clone()], id));
 
         profile.payload.find_server_mut(id).unwrap().settings.display.inherit = true;
         profile.payload.settings.display.value.resolution_mode = ResolutionMode::Custom { width: 1001, height: 701 };
@@ -198,12 +257,103 @@ mod tests {
         let changed = prepare_launch(&[profile.clone()], id, (801, 601), None).unwrap();
         assert_eq!(changed.settings.credentials.username, "edited-ancestor");
         assert_eq!((changed.initial_width, changed.initial_height), (1000, 701));
-        let group = profile.payload.find_group_mut(group_id).unwrap();
-        group.settings.display.inherit = false;
-        group.settings.display.value.resize_behavior = Some(ResizeBehavior::AutoReconnectNewAspectRatio);
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::Fixed);
+        assert!(!resize_enabled(&[profile.clone()], id));
+
+        {
+            let group = profile.payload.find_group_mut(group_id).unwrap();
+            group.settings.display.inherit = false;
+            group.settings.display.value.resize_behavior =
+                Some(ResizeBehavior::AutoReconnectNewAspectRatio);
+            group.settings.display.value.resolution_mode =
+                ResolutionMode::Custom { width: 1001, height: 701 };
+        }
+        // A custom resolution stays fixed even when the saved resize choice is reconnect.
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::Fixed);
+        assert!(!resize_enabled(&[profile.clone()], id));
+
+        profile
+            .payload
+            .find_group_mut(group_id)
+            .unwrap()
+            .settings
+            .display
+            .value
+            .resolution_mode = ResolutionMode::DynamicPane;
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::Reconnect);
         assert!(resize_enabled(&[profile.clone()], id));
         let changed = prepare_launch(&[profile], id, (801, 601), None).unwrap();
         assert_eq!(changed.settings.display.resize_behavior, Some(ResizeBehavior::AutoReconnectNewAspectRatio));
+        assert_eq!((changed.initial_width, changed.initial_height), (800, 601));
+    }
+
+    #[test]
+    fn new_profiles_use_in_place_pane_resize_and_saved_explicit_aspect_ratio_stays_local() {
+        let (mut profile, id, _) = profile_with_nested_server("rdp.invalid");
+        profile.payload.settings.credentials.value.username = "user".into();
+        profile.payload.find_server_mut(id).unwrap().settings.credentials.inherit = true;
+
+        let launch = prepare_launch(&[profile.clone()], id, (1601, 901), None).unwrap();
+        assert_eq!((launch.initial_width, launch.initial_height), (1600, 901));
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::InPlace);
+
+        {
+            let server = profile.payload.find_server_mut(id).unwrap();
+            server.settings.display.inherit = false;
+            server.settings.display.value.resize_behavior =
+                Some(ResizeBehavior::MaintainAspectRatio);
+        }
+        assert_eq!(resize_policy(&[profile.clone()], id), ResizePolicy::Fixed);
+        assert!(!resize_enabled(&[profile.clone()], id));
+
+        profile
+            .payload
+            .find_server_mut(id)
+            .unwrap()
+            .settings
+            .display
+            .value
+            .resize_behavior = Some(ResizeBehavior::DynamicResize);
+        assert_eq!(resize_policy(&[profile], id), ResizePolicy::InPlace);
+    }
+
+    #[test]
+    fn default_in_place_resize_survives_profile_save_and_reopen() {
+        let (mut profile, id, _) = profile_with_nested_server("rdp.invalid");
+        profile.payload.settings.credentials.value.username = "user".into();
+        profile.payload.find_server_mut(id).unwrap().settings.credentials.inherit = true;
+        assert_eq!(
+            profile.payload.settings.display.value.resize_policy(),
+            ResizePolicy::InPlace
+        );
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-artifacts")
+            .join(format!("resize-preparation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("synthetic.rdpprof");
+        let keys = base.join("keys");
+        save_profile_with_keys_dir(&profile, &path, &keys).unwrap();
+        let reopened = open_profile_with_password_and_keys_dir(&path, "", &keys).unwrap();
+
+        assert_eq!(
+            reopened.payload.settings.display.value.resize_behavior,
+            Some(ResizeBehavior::DynamicResize)
+        );
+        assert!(!reopened.payload.settings.display.value.dynamic_resize);
+        assert_eq!(
+            reopened.payload.settings.display.value.resize_policy(),
+            ResizePolicy::InPlace
+        );
+        assert_eq!(
+            prepare_launch(&[reopened], id, (1601, 901), None)
+                .unwrap()
+                .settings
+                .display
+                .resize_policy(),
+            ResizePolicy::InPlace
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -248,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_saved_password_blob_falls_back_to_empty_password() {
+    fn unreadable_saved_password_stops_launch_without_a_blank_fallback() {
         let (mut profile, id, _) = profile_with_nested_server("rdp.invalid");
         let server = profile.payload.find_server_mut(id).unwrap();
         server.settings.credentials.value.username = "configured-user".into();
@@ -257,9 +407,81 @@ mod tests {
             ciphertext_b64: "not-base64".into(),
         });
 
+        let result = prepare_launch(&[profile], id, (800, 600), None);
+        match result {
+            Err(PreparationError::UnreadableCredential {
+                profile_name,
+                location,
+                ..
+            }) => {
+                assert_eq!(profile_name, "synthetic");
+                assert_eq!(
+                    location,
+                    CredentialLocation::Server {
+                        display_name: "server".to_owned(),
+                        host: "rdp.invalid".to_owned(),
+                    }
+                );
+            }
+            Ok(_) => panic!("expected a typed credential error, got launch parameters"),
+            Err(other) => panic!("expected a typed credential error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_inherited_password_names_the_source_and_blank_values_still_work() {
+        let (mut profile, id, _) = profile_with_nested_server("rdp.invalid");
+        profile.payload.settings.credentials.value.username = "ancestor-user".into();
+        profile.payload.settings.credentials.value.password = Some(crate::model::EncryptedBlob {
+            nonce_b64: "not-base64".into(),
+            ciphertext_b64: "not-base64".into(),
+        });
+        profile.payload.find_server_mut(id).unwrap().settings.credentials.inherit = true;
+
+        match prepare_launch(&[profile.clone()], id, (800, 600), None) {
+            Err(PreparationError::UnreadableCredential {
+                location,
+                profile_name,
+                ..
+            }) => {
+                assert_eq!(profile_name, "synthetic");
+                assert_eq!(
+                    location,
+                    CredentialLocation::Profile {
+                        name: "synthetic".to_owned()
+                    }
+                );
+            }
+            Ok(_) => panic!("expected a typed credential error, got launch parameters"),
+            Err(other) => panic!("expected a typed credential error, got {other:?}"),
+        }
+
+        profile.payload.settings.credentials.value.password = None;
         let launch = prepare_launch(&[profile], id, (800, 600), None).unwrap();
-        assert_eq!(launch.settings.credentials.username, "configured-user");
-        assert!(launch.decrypted_password.is_empty());
+        assert_eq!(launch.settings.credentials.username, "ancestor-user");
+        assert!(launch.decrypted_password.is_empty(), "a missing password stays blank");
+    }
+
+    #[test]
+    fn prompted_credentials_are_used_even_if_the_saved_blob_is_unreadable() {
+        let (mut profile, id, _) = profile_with_nested_server("rdp.invalid");
+        profile.payload.find_server_mut(id).unwrap().settings.credentials.value.username =
+            "configured-user".into();
+        profile.payload.find_server_mut(id).unwrap().settings.credentials.value.password =
+            Some(crate::model::EncryptedBlob {
+                nonce_b64: "not-base64".into(),
+                ciphertext_b64: "not-base64".into(),
+            });
+
+        let launch = prepare_launch(
+            &[profile],
+            id,
+            (800, 600),
+            Some(("prompted".into(), String::new(), "secret".into())),
+        )
+        .unwrap();
+        assert_eq!(launch.settings.credentials.username, "prompted");
+        assert_eq!(&*launch.decrypted_password, "secret");
     }
 
     #[test]
