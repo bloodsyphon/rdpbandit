@@ -30,6 +30,12 @@ const TREE_VIEW_CSS: &str = "
 .bandit-tree-view listview > row:hover {
     background-color: alpha(@theme_fg_color, 0.06);
 }
+/* Use the same slot width for expansion arrows and leaf indents in every theme. */
+.bandit-tree-view treeexpander > indent,
+.bandit-tree-view treeexpander > expander {
+    min-width: 12px;
+    -gtk-icon-size: 12px;
+}
 .bandit-tree-view .boxed-row .row-name,
 .bandit-tree-view .boxed-row .caption {
     color: @theme_fg_color;
@@ -631,10 +637,9 @@ fn bind_row_widgets(
         if data.kind == NodeKind::Profile {
             label.add_css_class("heading");
         }
-        // Only a Server can ever show a dot, so only a Server reserves the slot. Keeping it on
-        // group and profile rows pushed their icon and name a dot's width away from the arrow.
+        // Groups reserve the same space as sibling Servers, but only connected Servers show a dot.
         let is_server = data.kind == NodeKind::Server;
-        dot.set_visible(is_server);
+        dot.set_visible(data.kind != NodeKind::Profile);
         dot.set_opacity(if is_server && data.connected { 1.0 } else { 0.0 });
         if !status_text.is_empty() {
             status.add_css_class("dim-label");
@@ -789,8 +794,7 @@ impl ServerTreeView {
                 let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 hbox.set_margin_top(2);
                 hbox.set_margin_bottom(2);
-                // Hidden until a bind says otherwise: `bind_row_widgets` shows it only on
-                // Server rows, and an unbound row must not claim the slot.
+                // Binding reserves this slot for Group and Server rows only.
                 let dot = gtk4::Label::new(Some("●"));
                 dot.add_css_class("status-dot");
                 dot.set_valign(gtk4::Align::Center);
@@ -1928,7 +1932,12 @@ pub(crate) mod presentation_tests {
         profile.dirty = true;
         let mut server = crate::model::ServerNode::new("DC01", "host.invalid", 3389);
         server.server.show_ip_in_tree = true;
-        profile.payload.servers.push(server);
+        let mut parent_group = GroupNode::new("Parent Group");
+        parent_group.servers.push(server);
+        let mut sibling_group = GroupNode::new("Sibling Group");
+        sibling_group.servers.push(crate::model::ServerNode::new("Nested Server", "nested.invalid", 3389));
+        parent_group.groups.push(sibling_group);
+        profile.payload.groups.push(parent_group);
         let runtime = std::sync::Arc::new(
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
         );
@@ -1970,6 +1979,12 @@ pub(crate) mod presentation_tests {
             1,
             "only the connected Server row shows a dot"
         );
+        let sibling_group = find_label(tree.widget(), "Sibling Group").expect("mapped sibling Group");
+        let sibling_server = find_label(tree.widget(), "DC01 (host.invalid)").expect("mapped sibling Server");
+        let nested_server = find_label(tree.widget(), "Nested Server").expect("mapped nested Server");
+        let x = |label: &gtk4::Label| label.compute_bounds(tree.widget()).unwrap().x();
+        assert_eq!(x(&sibling_group), x(&sibling_server), "sibling names share a column");
+        assert!(x(&nested_server) > x(&sibling_group), "children retain a deeper indent");
         let profile_name = find_label(tree.widget(), "A <B> & C *").expect("mapped Profile name");
         let protection = profile_name
             .next_sibling()
@@ -2007,7 +2022,11 @@ pub(crate) mod presentation_tests {
             NodeKind::Group, "Lab", "", false, false,
         )));
         assert_eq!(dot.opacity(), 0.0);
-        assert!(!dot.is_visible(), "Group rows give the slot back to the layout");
+        assert!(dot.is_visible(), "Group rows reserve the same space as Servers");
+        bind_row_widgets(&dot, &name, &status, &icon, Some(data(
+            NodeKind::Profile, "Lab Profile", "", false, false,
+        )));
+        assert!(!dot.is_visible(), "Profile rows keep their compact layout");
         bind_row_widgets(&dot, &name, &status, &icon, Some(data(
             NodeKind::Server, "DC01", "Live", true, false,
         )));

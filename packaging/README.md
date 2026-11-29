@@ -15,10 +15,10 @@ to Cargo's target directory (`target/` by default). It does not install the
 package. Runtime library requirements are derived on the build host; build on
 the oldest distribution you intend to support and test the package there.
 
-To install the `0.1.1` amd64 build, for example:
+To install the `0.1.2` amd64 build, for example:
 
 ```sh
-sudo apt install ./target/rdpbandit_0.1.1_amd64.deb
+sudo apt install ./target/rdpbandit_0.1.2_amd64.deb
 ```
 
 Publish the `.deb` as a GitHub Release asset rather than committing the binary
